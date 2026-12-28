@@ -517,7 +517,6 @@ tailscale.com/tsnet               — Embedded Tailscale node
 
 - **Takeout needs free space in %TEMP%** — the whole export is extracted there before the preview, on top of the ZIPs and the final copies.
 
-- **tsnet-state is path-relative** — server sets `cmd.Dir` to its own directory. Do not move `server.exe` without also moving `tsnet-state\`.
 
 - **iOS LAN access needs no TLS** — native iOS apps can use plain HTTP for local network via `NSAllowsLocalNetworking` in Info.plist. Self-signed certs are a browser-only concern.
 

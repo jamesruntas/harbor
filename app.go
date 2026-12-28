@@ -52,7 +52,7 @@ func (a *App) startup(ctx context.Context) {
 	}
 
 	cmd := exec.Command(bin)
-	cmd.Dir = filepath.Dir(bin) // server resolves ../harbor.db relative to its own location
+	cmd.Dir = filepath.Dir(bin)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 

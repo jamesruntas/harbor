@@ -96,7 +96,6 @@ Section
     SetOutPath "$INSTDIR\tools"
     File "tools\exiftool.exe"
     File "tools\ffmpeg.exe"
-    File "tools\gpth.exe"
     SetOutPath $INSTDIR
 
     CreateShortcut "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"

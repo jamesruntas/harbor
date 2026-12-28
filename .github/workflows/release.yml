@@ -9,7 +9,6 @@ on:
 env:
   EXIFTOOL_VERSION: "13.25"
   FFMPEG_VERSION:   "7.1"       # BtbN LGPL essentials build tag
-  GPTH_VERSION:     "4.0.0"     # TheLastGimbus/GooglePhotosTakeoutHelper
 
 jobs:
   build:
@@ -76,12 +75,6 @@ jobs:
           Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ffmpeg_tmp" -Force
           Get-ChildItem "ffmpeg_tmp" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1 |
             Copy-Item -Destination "$toolsDir\ffmpeg.exe"
-
-          # GPTH (Google Photos Takeout Helper)
-          $gpthVer = $env:GPTH_VERSION
-          $gpthUrl = "https://github.com/TheLastGimbus/GooglePhotosTakeoutHelper/releases/download/v${gpthVer}/gpth-Windows.exe"
-          Write-Host "Downloading GPTH $gpthVer from $gpthUrl"
-          Invoke-WebRequest -Uri $gpthUrl -OutFile "$toolsDir\gpth.exe"
 
           Write-Host "Tools downloaded:"
           Get-ChildItem $toolsDir | Format-Table Name, Length

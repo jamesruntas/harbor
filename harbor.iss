@@ -37,7 +37,6 @@ Source: "server\server.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; Bundled tools
 Source: "tools\exiftool.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "tools\ffmpeg.exe";   DestDir: "{app}\tools"; Flags: ignoreversion
-Source: "tools\gpth.exe";     DestDir: "{app}\tools"; Flags: ignoreversion
 
 [Icons]
 ; Start Menu
