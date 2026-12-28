@@ -101,31 +101,56 @@ Content-Type is inferred from the file extension.
 
 ---
 
-## iOS Upload
+## iPhone Upload
+
+The phone asks which photos are missing, then sends them one by one. Both requests answer `503` while a Google Takeout import is under way, and `500` if `media_folder` is not set.
+
+### `POST /api/upload/check`
+
+**Request**
+```json
+{ "items": [{ "name": "IMG_0099.HEIC", "taken": 1766255415000 }] }
+```
+
+`taken` is the capture time in milliseconds since 1970. Send at most a few thousand items at once.
+
+**Response** — one answer per item, in the same order
+```json
+{ "results": ["send"] }
+```
+
+| Answer | Meaning |
+|---|---|
+| `have` | The library has a file with this name and capture time (to the second), and it is not empty |
+| `send` | Upload it |
+| `skip` | Harbor does not store it: unsupported type, or Snapchat chat media (`cm-chat-media-*`) |
 
 ### `POST /api/upload`
 
-Upload a single photo or video from the iOS app. File is saved to `media_folder`, indexed immediately, thumbnail generated.
+Upload one photo or video. The request body is the file itself, of any size.
 
-**Request:** `multipart/form-data`, field name `file`. Max body 500 MB.
+| Header | Value |
+|---|---|
+| `X-Harbor-Filename` | File name, percent-encoded |
+| `X-Harbor-Taken` | Capture time in milliseconds since 1970 |
 
-**Supported extensions:** `.jpg` `.jpeg` `.heic` `.png` `.gif` `.mp4` `.mov` `.m4v` `.avi` `.mkv` `.wmv` `.webm`
+The file is saved as `media_folder/2025-06/2025-06-15T120000_IMG_0099.HEIC`, with the capture time as its file time, and indexed immediately. Contents already in the library are not stored again. A 0-byte library file with the same name and capture time is filled in. No other file is ever replaced.
 
 **Response**
 ```json
-{
-  "status": "ok",
-  "id": 1024,
-  "filename": "IMG_0099.HEIC"
-}
+{ "status": "added", "filename": "2025-06-15T120000_IMG_0099.HEIC" }
 ```
+
+`status` is `added`, `filled` (an empty file) or `duplicate`.
 
 **Errors**
 
 | Status | Meaning |
 |---|---|
-| `400` | Missing `file` field, unsupported extension, or unparseable body |
-| `500` | `media_folder` not configured, or disk write error |
+| `400` | A header is missing or invalid |
+| `415` | Harbor does not store this kind of file |
+| `422` | The file is empty |
+| `500` | Disk write error |
 
 ---
 

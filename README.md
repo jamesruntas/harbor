@@ -190,7 +190,8 @@ Pre-build validation before writing production code. All critical items done.
 - [x] Duplicate detection — compares file contents (SHA-256), whatever the file name; the preview also counts files that share a name and time but differ in content
 - [x] Preview before import — shows new count vs duplicate count, user confirms or cancels
 - [x] Non-destructive — only files that are 0 bytes are ever replaced; new files copied flat into `media_folder`, each copy verified, temp workspace cleaned up
-- [x] Google's trash and file types Harbor can't show (GIF, WebP, …) are left out and counted in the preview
+- [x] Google's trash and file types Harbor can't show (raw photos such as DNG) are left out and counted in the preview
+- [x] Albums, favourites and locations stored in the database, also for photos already in the library (`albums`, `album_media`, `media.favorite`). There is no view for albums or favourites yet
 - [x] Indexed automatically after copy — ExifTool runs on imported files, thumbnails generated
 - [x] SSE refresh — grid updates automatically when import completes
 - [ ] In-app guided Takeout request walkthrough *(deferred to Phase 3 polish)*
@@ -222,7 +223,7 @@ Pre-build validation before writing production code. All critical items done.
 - [ ] First-run onboarding wizard
 
 #### iOS Upload Receiver *(pulled forward)*
-- [x] `POST /api/upload` — receives single file from iOS app, saves to `media_folder`, indexes immediately, returns `{id, filename, status}`
+- [x] `POST /api/upload/check` and `POST /api/upload` — tells the phone what is missing, then stores each file once (`server/upload.go`)
 
 ---
 
@@ -243,9 +244,9 @@ Pre-build validation before writing production code. All critical items done.
 - [ ] QR code scanner on first launch → store server URL + token
 - [ ] Photo library browser (SwiftUI grid, same month-bucketed layout)
 - [ ] Video player (AVPlayer)
-- [ ] Photo upload iOS → Windows via `POST /api/upload`
+- [x] Automatic upload of everything new while the app is open, on home Wi-Fi only
 - [ ] Background upload (URLSession background task)
-- [ ] Upload queue with retry logic
+- [x] Upload queue with retry logic
 - [ ] Progress indicators
 - [ ] Movie browser + AVPlayer streaming
 
@@ -356,7 +357,8 @@ server.exe
     ├── GET  /api/takeout/status                  → {phase, progress, new_count, fill_count, dup_count, failed_zips, failed_files, error, …}
     ├── POST /api/takeout/confirm                 → approve preview, begin file copy
     ├── POST /api/takeout/cancel                  → cancel at preview, clean up temp files
-    ├── POST /api/upload                          → receive single file from iOS (multipart), index immediately
+    ├── POST /api/upload/check                    → which of these photos does the library still need?
+    ├── POST /api/upload                          → receive one file from the iPhone, skip duplicates, index immediately
     ├── GET  /api/pairing                         → {lan_url, tailscale_url, token} for QR pairing
     ├── GET  /api/backup/drives                   → list drive roots on this machine
     ├── GET  /api/backup/status                   → {status, last_backup_at, error}
@@ -513,6 +515,8 @@ tailscale.com/tsnet               — Embedded Tailscale node
 
 - **Snapchat filenames** — iOS saves Snapchat videos with colons in filenames (reserved on Windows). Must sanitise at ingestion *(not yet implemented)*.
 
+- **Startup index** — the server scans `media_folder` once at every start, so files that arrived while Harbor was closed appear by themselves. Known files are not read again.
+
 - **Takeout imports land in the synced folder** — `media_folder` is also the Syncthing folder, which syncs both ways, so imported files may be offered to the phone.
 
 - **Takeout needs free space in %TEMP%** — the whole export is extracted there before the preview, on top of the ZIPs and the final copies.
@@ -540,7 +544,7 @@ All server-side prerequisites are done. iOS app development can begin.
 
 4. **Full-size view + video player** — AVPlayer, `GET /api/stream/{id}` with range requests for seeking.
 
-5. **Upload** — `POST /api/upload` multipart, background URLSession task, upload queue with retry.
+5. **Upload** — runs while the app is open: every new photo and edit, one at a time, with retry. One way; deleting on either side does not delete on the other.
 
 6. **Movies tab** — `GET /api/movies` + AVPlayer streaming.
 

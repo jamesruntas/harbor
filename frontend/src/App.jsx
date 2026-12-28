@@ -43,7 +43,12 @@ function stripExt(filename) {
 }
 
 function isVideo(filename) {
-  return /\.(mp4|mov)$/i.test(filename)
+  return /\.(mp4|mov|m4v|3gp|webm|mkv|avi|mpe?g|mts|wmv)$/i.test(filename)
+}
+
+// These can be animated, so the viewer shows the original instead of a JPEG.
+function isAnimated(filename) {
+  return /\.(gif|webp)$/i.test(filename)
 }
 
 const PAGE_SIZE = 100 // fixed by the server
@@ -56,6 +61,8 @@ const previewUrl   = id => `http://127.0.0.1:4242/api/preview/${id}`
 // ── Lightbox ──────────────────────────────────────────────────────────────────
 
 function Lightbox({ item, items, streamUrl, onClose, onPrev, onNext }) {
+  const [failedId, setFailedId] = useState(null) // video this PC cannot play
+
   useEffect(() => {
     function onKey(e) {
       if (e.key === 'Escape') onClose()
@@ -80,10 +87,12 @@ function Lightbox({ item, items, streamUrl, onClose, onPrev, onNext }) {
         <button className="lb-nav lb-next" onClick={e => { e.stopPropagation(); onNext() }}>›</button>
       )}
       <div className="lb-content" onClick={e => e.stopPropagation()}>
-        {(forceVideo || isVideo(item.filename)) ? (
-          <video key={item.id} className="lb-media" controls autoPlay src={streamUrl(item.id)} />
+        {failedId === item.id ? (
+          <p className="lb-unplayable">Harbor can't play this video format yet. The file itself is safe in your library.</p>
+        ) : (forceVideo || isVideo(item.filename)) ? (
+          <video key={item.id} className="lb-media" controls autoPlay src={streamUrl(item.id)} onError={() => setFailedId(item.id)} />
         ) : (
-          <img key={item.id} className="lb-media" src={previewUrl(item.id)} alt={item.filename} />
+          <img key={item.id} className="lb-media" src={isAnimated(item.filename) ? streamUrl(item.id) : previewUrl(item.id)} alt={item.filename} />
         )}
         <div className="lb-info">
           <span className="lb-name">{item.filename}</span>
@@ -336,6 +345,12 @@ function TakeoutReport({ status }) {
         </div>
       )}
       <ul className="takeout-notes">
+        {(status.album_count > 0 || status.fav_count > 0) && (
+          <li>Albums kept: {status.album_count}. Favourites kept: {status.fav_count}. Harbor can't show these yet.</li>
+        )}
+        {status.detail_count > 0 && (
+          <li>Files you already have that also get album, favourite or location details: {status.detail_count}</li>
+        )}
         {status.other_count > 0 && (
           <li>{status.other_count} of the new files share a name and time with one you have, but the contents differ. Both are kept.</li>
         )}
@@ -502,8 +517,8 @@ function TakeoutModal({ onClose }) {
         {phase === 'preview' && (
           <div className="modal-footer">
             <button className="index-btn secondary" onClick={handleCancel}>Cancel</button>
-            <button className="index-btn" onClick={handleConfirm} disabled={status.new_count + status.fill_count === 0}>
-              Import {status.new_count + status.fill_count} files
+            <button className="index-btn" onClick={handleConfirm} disabled={status.new_count + status.fill_count + status.detail_count === 0}>
+              {status.new_count + status.fill_count > 0 ? `Import ${status.new_count + status.fill_count} files` : 'Save details'}
             </button>
           </div>
         )}

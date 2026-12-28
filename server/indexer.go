@@ -6,14 +6,35 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	exiftool "github.com/barasher/go-exiftool"
 )
 
 var supportedExts = map[string]bool{
-	".jpg": true, ".jpeg": true, ".png": true,
-	".heic": true, ".mp4": true, ".mov": true,
+	".jpg": true, ".jpeg": true, ".png": true, ".heic": true, ".heif": true,
+	".gif": true, ".webp": true, ".avif": true, ".bmp": true, ".tif": true, ".tiff": true,
+	".mp4": true, ".mov": true, ".m4v": true, ".3gp": true, ".webm": true, ".mkv": true,
+	".avi": true, ".mpg": true, ".mpeg": true, ".mts": true, ".wmv": true,
+}
+
+// newExiftool starts ExifTool with signed decimal coordinates (-74.006 rather than
+// 74 deg 0' 21.60" W), the form the database stores.
+func newExiftool(path string) (*exiftool.Exiftool, error) {
+	return exiftool.NewExiftool(exiftool.SetExiftoolBinaryPath(path), exiftool.CoordFormant("%+.6f"))
+}
+
+// fieldNumber reads a metadata field that ExifTool may return as text.
+func fieldNumber(fields map[string]interface{}, key string) float64 {
+	switch v := fields[key].(type) {
+	case float64:
+		return v
+	case string:
+		n, _ := strconv.ParseFloat(v, 64)
+		return n
+	}
+	return 0
 }
 
 // isHiddenDir reports whether a folder is bookkeeping rather than media, such as
@@ -95,12 +116,7 @@ func indexFile(path string, et *exiftool.Exiftool, db *sql.DB, thumb *Thumbnaile
 			return ""
 		}
 		getFloat = func(key string) float64 {
-			if v, ok := m.Fields[key]; ok {
-				if n, ok := v.(float64); ok {
-					return n
-				}
-			}
-			return 0
+			return fieldNumber(m.Fields, key)
 		}
 	}
 
@@ -108,6 +124,10 @@ func indexFile(path string, et *exiftool.Exiftool, db *sql.DB, thumb *Thumbnaile
 	dateTaken := getString("DateTimeOriginal")
 	if dateTaken == "" {
 		dateTaken = getString("CreateDate")
+	}
+	// Videos saved from other apps often have an all-zero date, which means unknown.
+	if strings.HasPrefix(dateTaken, "0000") {
+		dateTaken = ""
 	}
 
 	result, err := db.Exec(`INSERT OR IGNORE INTO media
@@ -139,14 +159,82 @@ func indexFile(path string, et *exiftool.Exiftool, db *sql.DB, thumb *Thumbnaile
 	return true
 }
 
+// backfillLocations stores the location of photos indexed before Harbor could read
+// coordinates. It runs once per library.
+func backfillLocations(et *exiftool.Exiftool, db *sql.DB) {
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version >= 1 {
+		return
+	}
+	rows, err := db.Query(`SELECT path FROM media WHERE COALESCE(latitude, 0) = 0 AND COALESCE(longitude, 0) = 0`)
+	if err != nil {
+		log.Printf("locations: cannot list media: %v", err)
+		return
+	}
+	var paths []string
+	for rows.Next() {
+		var path string
+		if rows.Scan(&path) == nil {
+			paths = append(paths, path)
+		}
+	}
+	rows.Close()
+
+	found := 0
+	for _, path := range paths {
+		m := et.ExtractMetadata(path)
+		if len(m) == 0 || m[0].Err != nil {
+			continue
+		}
+		lat, lon := fieldNumber(m[0].Fields, "GPSLatitude"), fieldNumber(m[0].Fields, "GPSLongitude")
+		if lat == 0 && lon == 0 {
+			continue
+		}
+		if _, err := db.Exec(`UPDATE media SET latitude = ?, longitude = ? WHERE path = ?`, lat, lon, path); err != nil {
+			log.Printf("locations: %v", err)
+			return
+		}
+		found++
+	}
+	if _, err := db.Exec(`PRAGMA user_version = 1`); err != nil {
+		log.Printf("locations: %v", err)
+	}
+	log.Printf("locations: added to %d photos already in the library", found)
+}
+
+// knownPaths returns the path of every file in the library.
+func knownPaths(db *sql.DB) (map[string]bool, error) {
+	rows, err := db.Query(`SELECT path FROM media`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	known := map[string]bool{}
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			return nil, err
+		}
+		known[path] = true
+	}
+	return known, rows.Err()
+}
+
+// indexFolder adds every media file that is not in the library yet. Known files are
+// not read again, so running it at each start is cheap.
 func indexFolder(folderPath string, exiftoolPath string, db *sql.DB, thumb *Thumbnailer, onFile func()) error {
-	et, err := exiftool.NewExiftool(exiftool.SetExiftoolBinaryPath(exiftoolPath))
+	et, err := newExiftool(exiftoolPath)
 	if err != nil {
 		return fmt.Errorf("exiftool init failed: %w", err)
 	}
 	defer et.Close()
 
 	removeEmptyFiles(db)
+	backfillLocations(et, db)
+	known, err := knownPaths(db)
+	if err != nil {
+		return fmt.Errorf("cannot list the library: %w", err)
+	}
 
 	return filepath.Walk(folderPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -158,7 +246,7 @@ func indexFolder(folderPath string, exiftoolPath string, db *sql.DB, thumb *Thum
 			}
 			return nil
 		}
-		if indexFile(path, et, db, thumb) {
+		if !known[path] && indexFile(path, et, db, thumb) {
 			onFile()
 		}
 		return nil

@@ -86,6 +86,9 @@ func main() {
 	broker     := newBroker()
 	bj         := newBackupJob(dataDir)
 
+	if s.MediaFolder != "" {
+		removeStaleUploads(s.MediaFolder)
+	}
 	removeEmptyFiles(db)
 	refreshThumbnails(db, thumb)
 
@@ -93,8 +96,15 @@ func main() {
 		log.Printf("watcher disabled: %v", err)
 	}
 
+	// Pick up what arrived while Harbor was closed. The watcher is running already,
+	// so nothing slips in between.
+	ij := &job{status: "idle"}
+	if s.MediaFolder != "" {
+		ij.start(s.MediaFolder, exiftoolPath, db, thumb, broker)
+	}
+
 	mux := http.NewServeMux()
-	registerHandlers(mux, exiftoolPath, cfg, db, thumb, preview, movieThumb, broker, bj)
+	registerHandlers(mux, exiftoolPath, cfg, db, thumb, preview, movieThumb, broker, ij, bj)
 	handler := AuthMiddleware(cfg.get().APIToken, mux)
 
 	// Local listener — used by the Wails UI

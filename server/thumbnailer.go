@@ -105,6 +105,15 @@ func isHEIC(path string) bool {
 	return ext == ".heic" || ext == ".heif"
 }
 
+// isWebImage reports whether browsers and iPhones can show the original file.
+func isWebImage(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".gif", ".webp", ".avif":
+		return true
+	}
+	return false
+}
+
 func (t *Thumbnailer) generate(id int64, sourcePath string) {
 	// iPhone HEICs are stored as a grid of 512px tiles. [0:g:0] is the assembled
 	// picture; [0:v:0] would be only its top-left tile. HEICs without a grid have
@@ -148,6 +157,11 @@ func (t *Thumbnailer) serve(w http.ResponseWriter, r *http.Request, id int64, so
 		t.ensure(id, sourcePath)
 	}
 	if !t.cached(id) {
+		if isWebImage(sourcePath) {
+			// FFmpeg cannot decode every one of these, animated WebP for example.
+			http.ServeFile(w, r, sourcePath)
+			return
+		}
 		http.NotFound(w, r)
 		return
 	}

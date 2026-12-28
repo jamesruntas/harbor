@@ -2,14 +2,13 @@ package main
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
-
-	exiftool "github.com/barasher/go-exiftool"
 )
 
 const takeoutTempPattern = "harbor-takeout-*"
@@ -58,6 +57,9 @@ func (t *takeoutJob) statusMap() map[string]any {
 		"unsupported":  plan.unsupported,
 		"failed_zips":  t.failedZips,
 		"failed_files": t.failed,
+		"album_count":  plan.albumCount,
+		"fav_count":    plan.favCount,
+		"detail_count": plan.detailCount,
 		"error":        t.errMsg,
 	}
 }
@@ -84,6 +86,13 @@ func (t *takeoutJob) begin(
 
 	go t.run(inputFolder, mediaFolder, exiftoolPath, db, thumb, broker)
 	return nil
+}
+
+// busy reports whether an import has started and not finished, preview included.
+func (t *takeoutJob) busy() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.phase != "idle" && t.phase != "done" && t.phase != "error"
 }
 
 func (t *takeoutJob) confirm() { t.answer(true) }
@@ -201,7 +210,7 @@ func (t *takeoutJob) run(
 	// ── Phase 4: copy into the media folder and index ────────────────────────
 
 	t.set("importing", "Starting…")
-	et, err := exiftool.NewExiftool(exiftool.SetExiftoolBinaryPath(exiftoolPath))
+	et, err := newExiftool(exiftoolPath)
 	if err != nil {
 		t.fail("ExifTool could not start: " + err.Error())
 		return
@@ -227,13 +236,32 @@ func (t *takeoutJob) run(
 			added++
 		}
 		indexFile(dest, et, db, thumb)
-		if !f.taken.IsZero() {
-			// Screenshots and saved pictures carry no date of their own.
-			if _, err := db.Exec(`UPDATE media SET date_taken = ? WHERE path = ? AND COALESCE(date_taken, '') = ''`,
-				f.taken.Format("2006:01:02 15:04:05"), dest); err != nil {
-				log.Printf("takeout: cannot date %s: %v", filepath.Base(dest), err)
-			}
+		if d := plan.details[f.src]; d != nil {
+			plan.details[dest] = d
+			delete(plan.details, f.src)
 		}
+	}
+	for _, f := range plan.files {
+		delete(plan.details, f.src) // could not be copied
+	}
+
+	t.set("importing", "Saving albums, favourites and locations…")
+	unsaved := 0
+	for path, d := range plan.details {
+		err := saveDetails(db, path, d)
+		if errors.Is(err, sql.ErrNoRows) { // on disk, but not in the library yet
+			indexFile(path, et, db, thumb)
+			err = saveDetails(db, path, d)
+		}
+		if err != nil {
+			log.Printf("takeout: cannot save the details of %s: %v", filepath.Base(path), err)
+			unsaved++
+		}
+	}
+	if unsaved > 0 {
+		t.mu.Lock()
+		t.failed = append(t.failed, fmt.Sprintf("Album, favourite or location details of %d photos could not be saved", unsaved))
+		t.mu.Unlock()
 	}
 
 	message := fmt.Sprintf("%d photos and videos added, %d empty files filled in.", added, filled)

@@ -26,6 +26,17 @@ func initDB(path string) *sql.DB {
 		make       TEXT,
 		model      TEXT
 	)`)
+	// Added later; fails harmlessly when the column is there already.
+	db.Exec(`ALTER TABLE media ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0`)
+	db.Exec(`CREATE TABLE IF NOT EXISTS albums (
+		id   INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT UNIQUE
+	)`)
+	db.Exec(`CREATE TABLE IF NOT EXISTS album_media (
+		album_id INTEGER,
+		media_id INTEGER,
+		PRIMARY KEY (album_id, media_id)
+	)`)
 	db.Exec(`CREATE TABLE IF NOT EXISTS movies (
 		id          INTEGER PRIMARY KEY AUTOINCREMENT,
 		path        TEXT UNIQUE,

@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -13,8 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-
-	exiftool "github.com/barasher/go-exiftool"
 )
 
 type MediaItem struct {
@@ -59,8 +56,10 @@ func (j *job) start(folderPath string, exiftoolPath string, db *sql.DB, thumb *T
 		if err != nil {
 			j.status = "error"
 			j.errMsg = err.Error()
+			log.Printf("index: %v", err)
 		} else {
 			j.status = "done"
+			log.Printf("index: %d new files", j.indexed)
 		}
 		j.mu.Unlock()
 		broker.publish("index-done")
@@ -98,8 +97,7 @@ func uniquePath(dir, filename string) string {
 	}
 }
 
-func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStore, db *sql.DB, thumb, preview, movieThumb *Thumbnailer, broker *Broker, bj *backupJob) {
-	j := &job{status: "idle"}
+func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStore, db *sql.DB, thumb, preview, movieThumb *Thumbnailer, broker *Broker, j *job, bj *backupJob) {
 	tj := newTakeoutJob()
 
 	// GET /api/media?year=0&month=0&offset=0 — paginated media list (100 per page).
@@ -477,67 +475,9 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 		w.Write([]byte(`{"status":"cancelled"}`))
 	})
 
-	// ── iOS upload ────────────────────────────────────────────────────────────
+	// ── iPhone upload ─────────────────────────────────────────────────────────
 
-	// POST /api/upload — receive a single file from the iOS app.
-	// Multipart form field name: "file".  Max body: 500 MB.
-	// Returns: {"id": N, "filename": "...", "status": "ok"}
-	mux.HandleFunc("POST /api/upload", func(w http.ResponseWriter, r *http.Request) {
-		if err := r.ParseMultipartForm(500 << 20); err != nil {
-			http.Error(w, "cannot parse multipart: "+err.Error(), http.StatusBadRequest)
-			return
-		}
-		f, header, err := r.FormFile("file")
-		if err != nil {
-			http.Error(w, "missing file field", http.StatusBadRequest)
-			return
-		}
-		defer f.Close()
-
-		if !supportedExts[strings.ToLower(filepath.Ext(header.Filename))] {
-			http.Error(w, "unsupported file type", http.StatusBadRequest)
-			return
-		}
-
-		mediaFolder := cfg.get().MediaFolder
-		if mediaFolder == "" {
-			http.Error(w, "media_folder not configured", http.StatusInternalServerError)
-			return
-		}
-
-		destPath := uniquePath(mediaFolder, filepath.Base(header.Filename))
-		dst, err := os.Create(destPath)
-		if err != nil {
-			http.Error(w, "cannot save file: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		if _, err := io.Copy(dst, f); err != nil {
-			dst.Close()
-			os.Remove(destPath)
-			http.Error(w, "write error: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		dst.Close()
-
-		// Index the uploaded file immediately.
-		var newID int64
-		et, err := exiftool.NewExiftool(exiftool.SetExiftoolBinaryPath(exiftoolPath))
-		if err == nil {
-			indexFile(destPath, et, db, thumb)
-			et.Close()
-			db.QueryRow(`SELECT id FROM media WHERE path = ?`, destPath).Scan(&newID)
-			broker.publish("new-file")
-		} else {
-			log.Printf("upload: exiftool unavailable, file saved without metadata: %v", err)
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
-			"status":   "ok",
-			"id":       newID,
-			"filename": filepath.Base(destPath),
-		})
-	})
+	registerUploadHandlers(mux, cfg, &uploader{exiftoolPath: exiftoolPath, db: db, thumb: thumb, broker: broker}, tj.busy)
 
 	// ── Pairing ───────────────────────────────────────────────────────────────
 

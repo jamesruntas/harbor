@@ -471,6 +471,8 @@ html, body, #app {
   margin-top: 12px;
 }
 
+.lb-unplayable { padding: 48px; color: #ccc; font-size: 14px; }
+
 /* ── Takeout modal ── */
 .takeout-start { text-align: center; padding: 8px 0; }
 

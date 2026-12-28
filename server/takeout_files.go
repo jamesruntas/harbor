@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -26,13 +29,15 @@ type zipFailure struct {
 	Reason string `json:"reason"`
 }
 
+const exportPrefix = "export "
+
 var partNumberRe = regexp.MustCompile(`(-\d+)?( ?\(\d+\))?\.zip$`)
 
 // exportName returns the name shared by all parts of one export, such as
 // takeout-20261228T200000Z-1 for takeout-20261228T200000Z-1-002.zip. Each export is
 // extracted to its own folder: another one may use the same names for other photos.
 func exportName(zipName string) string {
-	return "export " + partNumberRe.ReplaceAllString(strings.ToLower(zipName), "")
+	return exportPrefix + partNumberRe.ReplaceAllString(strings.ToLower(zipName), "")
 }
 
 // Characters Windows does not allow in file names. A colon is the dangerous one:
@@ -141,6 +146,20 @@ type sidecar struct {
 	title   string
 	taken   time.Time
 	trashed bool
+
+	favorite bool
+	lat, lon float64
+}
+
+// googleFolder is what the JSON files in one Takeout folder say.
+type googleFolder struct {
+	sidecars []sidecar
+	title    string // album title, if the folder describes an album
+}
+
+type geo struct {
+	Latitude  float64 `json:"latitude"`
+	Longitude float64 `json:"longitude"`
 }
 
 var counterRe = regexp.MustCompile(`\(\d+\)$`)
@@ -150,13 +169,13 @@ func splitCounter(s string) (rest, counter string) {
 	return strings.TrimSuffix(s, counter), counter
 }
 
-// readSidecars reads every photo sidecar in dir.
-func readSidecars(dir string) []sidecar {
+// readFolder reads every photo sidecar in dir, and its album title.
+func readFolder(dir string) googleFolder {
+	var out googleFolder
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil
+		return out
 	}
-	var out []sidecar
 	for _, e := range entries {
 		name := strings.ToLower(e.Name())
 		if e.IsDir() || !strings.HasSuffix(name, ".json") {
@@ -172,20 +191,66 @@ func readSidecars(dir string) []sidecar {
 			Taken struct {
 				Timestamp string `json:"timestamp"`
 			} `json:"photoTakenTime"`
-			Trashed bool `json:"trashed"`
+			Trashed   bool `json:"trashed"`
+			Favorited bool `json:"favorited"`
+			Geo       geo  `json:"geoData"`
+			GeoExif   geo  `json:"geoDataExif"`
 		}
 		if json.Unmarshal(raw, &j) != nil {
 			continue
 		}
 		secs, err := strconv.ParseInt(j.Taken.Timestamp, 10, 64)
 		if err != nil {
-			continue // album metadata and the like
+			if j.Title != "" { // not a photo, so it describes the album
+				out.title = j.Title
+			}
+			continue
 		}
-		s := sidecar{title: j.Title, taken: time.Unix(secs, 0), trashed: j.Trashed}
+		s := sidecar{title: j.Title, taken: time.Unix(secs, 0), trashed: j.Trashed, favorite: j.Favorited}
+		if j.Geo == (geo{}) {
+			j.Geo = j.GeoExif
+		}
+		s.lat, s.lon = j.Geo.Latitude, j.Geo.Longitude
 		s.base, s.counter = splitCounter(strings.TrimSuffix(name, ".json"))
-		out = append(out, s)
+		out.sidecars = append(out.sidecars, s)
 	}
 	return out
+}
+
+var yearFolderRe = regexp.MustCompile(`^photos from \d{4}$`)
+
+// Takeout folders that hold photos but are not albums.
+var notAlbums = map[string]bool{
+	"google photos": true, "takeout": true, "archive": true, "trash": true, "bin": true, "failed videos": true,
+}
+
+// isAlbum reports whether a Takeout folder is an album the user made.
+func isAlbum(dir string) bool {
+	name := strings.ToLower(filepath.Base(dir))
+	return !notAlbums[name] && !yearFolderRe.MatchString(name) && !strings.HasPrefix(name, exportPrefix)
+}
+
+// albumNames gives each album folder its name: the title from Google, or the folder
+// name when there is no title or a different album has the same one.
+func albumNames(folders map[string]googleFolder) map[string]string {
+	dirs := make([]string, 0, len(folders))
+	for dir := range folders {
+		if isAlbum(dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	sort.Strings(dirs)
+	names := map[string]string{}
+	owner := map[string]string{} // title → folder name using it
+	for _, dir := range dirs {
+		base, title := filepath.Base(dir), folders[dir].title
+		if used, taken := owner[title]; title == "" || taken && used != base {
+			title = base
+		}
+		owner[title] = base
+		names[dir] = title
+	}
+	return names
 }
 
 // findSidecar returns the sidecar belonging to a media file, or nil. Google names
@@ -329,22 +394,22 @@ func (l *library) hash(path string) (string, error) {
 	return h, err
 }
 
-// hasContent reports whether a file with exactly the same bytes is known already.
-// Only files of the same size are read.
-func (l *library) hasContent(path string, size int64) (bool, error) {
+// findContent returns a known file with exactly the same bytes, or "". Only files of
+// the same size are read.
+func (l *library) findContent(path string, size int64) (string, error) {
 	if len(l.bySize[size]) == 0 {
-		return false, nil
+		return "", nil
 	}
 	want, err := l.hash(path)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	for _, other := range l.bySize[size] {
 		if h, err := l.hash(other); err == nil && h == want {
-			return true, nil
+			return other, nil
 		}
 	}
-	return false, nil
+	return "", nil
 }
 
 // sameMoment compares capture times. The phone sync stored local time, so a photo
@@ -362,10 +427,7 @@ func sameMoment(a, b time.Time) bool {
 
 // Photo and video types that Google exports but Harbor cannot show.
 var unsupportedMedia = map[string]bool{
-	".gif": true, ".webp": true, ".dng": true, ".tif": true, ".tiff": true, ".bmp": true,
-	".heif": true, ".avif": true, ".m4v": true, ".avi": true, ".mkv": true, ".3gp": true,
-	".webm": true, ".mpg": true, ".mpeg": true, ".mts": true, ".wmv": true, ".mp": true,
-	".cr2": true, ".nef": true, ".arw": true,
+	".dng": true, ".cr2": true, ".nef": true, ".arw": true, ".mp": true,
 }
 
 func isMediaFile(path string) bool {
@@ -381,8 +443,36 @@ type importFile struct {
 	fill  string    // empty library file to replace; "" adds a new file
 }
 
+// photoDetails is what Google knows about a photo beyond the file itself. Every copy
+// in the export adds to it: the one in the year folder and those in albums.
+type photoDetails struct {
+	taken    time.Time
+	favorite bool
+	lat, lon float64
+	albums   []string
+}
+
+func (d *photoDetails) add(s *sidecar, album string) {
+	if s != nil {
+		if d.taken.IsZero() {
+			d.taken = s.taken
+		}
+		d.favorite = d.favorite || s.favorite
+		if d.lat == 0 && d.lon == 0 {
+			d.lat, d.lon = s.lat, s.lon
+		}
+	}
+	if album != "" && !slices.Contains(d.albums, album) {
+		d.albums = append(d.albums, album)
+	}
+}
+
 type importPlan struct {
 	files       []importFile
+	details     map[string]*photoDetails // by importFile.src, or by path for library files
+	albumCount  int                      // albums with at least one photo Harbor can show
+	favCount    int                      // favourites
+	detailCount int                      // library files that Google has such details for
 	fillCount   int            // files that replace an empty one
 	dupCount    int            // same contents already in the library
 	otherCount  int            // same name and time as a library file, different contents
@@ -403,16 +493,16 @@ func planImport(extractDir, mediaFolder string, onProgress func(done, total int)
 		side *sidecar
 	}
 	var dated, undated []candidate
-	sidecars := map[string][]sidecar{}
+	folders := map[string]googleFolder{}
 	err = filepath.WalkDir(extractDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !isMediaFile(path) {
 			return err
 		}
 		dir := filepath.Dir(path)
-		if _, ok := sidecars[dir]; !ok {
-			sidecars[dir] = readSidecars(dir)
+		if _, ok := folders[dir]; !ok {
+			folders[dir] = readFolder(dir)
 		}
-		if side := findSidecar(sidecars[dir], d.Name()); side != nil {
+		if side := findSidecar(folders[dir].sidecars, d.Name()); side != nil {
 			dated = append(dated, candidate{path, side})
 		} else {
 			undated = append(undated, candidate{path, nil})
@@ -426,7 +516,8 @@ func planImport(extractDir, mediaFolder string, onProgress func(done, total int)
 	// Album folders repeat photos, sometimes without the sidecar. Dated files go
 	// first so that the copy which knows its date is the one that is kept.
 	candidates := append(dated, undated...)
-	plan := &importPlan{unsupported: map[string]int{}}
+	albums := albumNames(folders)
+	plan := &importPlan{unsupported: map[string]int{}, details: map[string]*photoDetails{}}
 	for i, c := range candidates {
 		onProgress(i+1, len(candidates))
 		path, side := c.path, c.side
@@ -456,11 +547,19 @@ func planImport(extractDir, mediaFolder string, onProgress func(done, total int)
 			plan.trashCount++
 			continue
 		}
-		dup, err := lib.hasContent(path, info.Size())
+		same, err := lib.findContent(path, info.Size())
 		if err != nil {
 			return nil, err
 		}
-		if dup {
+		target := path
+		if same != "" {
+			target = same
+		}
+		if plan.details[target] == nil {
+			plan.details[target] = &photoDetails{}
+		}
+		plan.details[target].add(side, albums[filepath.Clean(dir)])
+		if same != "" {
 			plan.dupCount++
 			continue
 		}
@@ -476,6 +575,7 @@ func planImport(extractDir, mediaFolder string, onProgress func(done, total int)
 	for _, f := range plan.files {
 		if ext := strings.ToLower(filepath.Ext(f.src)); f.fill == "" && !supportedExts[ext] {
 			plan.unsupported[ext]++
+			delete(plan.details, f.src)
 			continue
 		}
 		if f.fill == "" && matchesExisting(f, lib) {
@@ -484,7 +584,28 @@ func planImport(extractDir, mediaFolder string, onProgress func(done, total int)
 		keep = append(keep, f)
 	}
 	plan.files = keep
+	plan.countDetails()
 	return plan, nil
+}
+
+func (p *importPlan) countDetails() {
+	isNew := map[string]bool{}
+	for _, f := range p.files {
+		isNew[f.src] = true
+	}
+	albums := map[string]bool{}
+	for path, d := range p.details {
+		for _, a := range d.albums {
+			albums[a] = true
+		}
+		if d.favorite {
+			p.favCount++
+		}
+		if !isNew[path] && (d.favorite || len(d.albums) > 0 || d.lat != 0 || d.lon != 0) {
+			p.detailCount++
+		}
+	}
+	p.albumCount = len(albums)
 }
 
 // matchEmptyFiles pairs photos with the empty library files they belong in: same
@@ -585,4 +706,46 @@ func stillEmpty(path string) error {
 		return errNotEmpty
 	}
 	return nil
+}
+
+// saveDetails stores Google's albums, favourites, locations and dates for a file in
+// the library. Dates and locations only fill gaps; what the photo itself says wins.
+func saveDetails(db *sql.DB, path string, d *photoDetails) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var id int64
+	if err := tx.QueryRow(`SELECT id FROM media WHERE path = ?`, path).Scan(&id); err != nil {
+		return err
+	}
+	if !d.taken.IsZero() {
+		// Screenshots and saved pictures carry no date of their own.
+		if _, err := tx.Exec(`UPDATE media SET date_taken = ? WHERE id = ? AND COALESCE(date_taken, '') = ''`,
+			d.taken.Format("2006:01:02 15:04:05"), id); err != nil {
+			return err
+		}
+	}
+	if d.lat != 0 || d.lon != 0 {
+		if _, err := tx.Exec(`UPDATE media SET latitude = ?, longitude = ?
+			WHERE id = ? AND COALESCE(latitude, 0) = 0 AND COALESCE(longitude, 0) = 0`, d.lat, d.lon, id); err != nil {
+			return err
+		}
+	}
+	if d.favorite {
+		if _, err := tx.Exec(`UPDATE media SET favorite = 1 WHERE id = ?`, id); err != nil {
+			return err
+		}
+	}
+	for _, album := range d.albums {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO albums (name) VALUES (?)`, album); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO album_media (album_id, media_id)
+			SELECT id, ? FROM albums WHERE name = ?`, id, album); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }

@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	exiftool "github.com/barasher/go-exiftool"
 	"github.com/fsnotify/fsnotify"
 )
 
@@ -22,7 +21,7 @@ import (
 // The watcher keeps a single ExifTool process alive for its lifetime,
 // avoiding the per-file spawn overhead of the bulk indexer.
 func startWatcher(folderPath string, exiftoolPath string, db *sql.DB, thumb *Thumbnailer, broker *Broker) error {
-	et, err := exiftool.NewExiftool(exiftool.SetExiftoolBinaryPath(exiftoolPath))
+	et, err := newExiftool(exiftoolPath)
 	if err != nil {
 		return fmt.Errorf("watcher: exiftool init failed: %w", err)
 	}
