@@ -379,6 +379,7 @@ html, body, #app {
   border-radius: 10px;
   width: 480px;
   max-width: 90vw;
+  max-height: 90vh;
   display: flex;
   flex-direction: column;
 }
@@ -404,7 +405,7 @@ html, body, #app {
 }
 .modal-close:hover { color: var(--text); }
 
-.modal-body { padding: 20px; }
+.modal-body { padding: 20px; overflow-y: auto; color-scheme: dark; }
 
 .modal-footer {
   display: flex;
@@ -457,6 +458,19 @@ html, body, #app {
   color: var(--text-dim);
   margin-top: 8px;
 }
+
+.pairing {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+.pairing svg { flex-shrink: 0; border-radius: 6px; }
+.pairing-text {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+.pairing-text p + p { margin-top: 8px; }
 
 .setting-error {
   font-size: 12px;

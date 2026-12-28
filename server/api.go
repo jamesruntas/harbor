@@ -84,19 +84,6 @@ func AuthMiddleware(token string, next http.Handler) http.Handler {
 	})
 }
 
-// getLANIP returns the local IP the OS would use to reach the internet —
-// a UDP dial triggers a routing-table lookup without sending any packets.
-func getLANIP() string {
-	conn, err := net.Dial("udp", "8.8.8.8:80")
-	if err == nil {
-		defer conn.Close()
-		if addr, ok := conn.LocalAddr().(*net.UDPAddr); ok {
-			return addr.IP.String()
-		}
-	}
-	return "localhost"
-}
-
 // uniquePath returns a path that does not yet exist on disk.
 // If dir/filename is taken it tries dir/base_1.ext, dir/base_2.ext, …
 func uniquePath(dir, filename string) string {
@@ -111,7 +98,7 @@ func uniquePath(dir, filename string) string {
 	}
 }
 
-func registerHandlers(mux *http.ServeMux, exiftoolPath string, gpthPath string, cfg *settingsStore, db *sql.DB, thumb *Thumbnailer, movieThumb *Thumbnailer, broker *Broker, bj *backupJob) {
+func registerHandlers(mux *http.ServeMux, exiftoolPath string, gpthPath string, cfg *settingsStore, db *sql.DB, thumb, preview, movieThumb *Thumbnailer, broker *Broker, bj *backupJob) {
 	j := &job{status: "idle"}
 	tj := newTakeoutJob()
 
@@ -288,15 +275,29 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, gpthPath string, 
 		http.ServeContent(w, r, filepath.Base(filePath), fi.ModTime(), f)
 	})
 
-	// GET /api/thumbnail/{id} — serve cached thumbnail JPEG.
-	mux.HandleFunc("GET /api/thumbnail/{id}", func(w http.ResponseWriter, r *http.Request) {
-		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-		if err != nil {
-			http.Error(w, "invalid id", http.StatusBadRequest)
-			return
+	// serveMediaImage serves a scaled JPEG of a media item, generating it on first use.
+	serveMediaImage := func(t *Thumbnailer) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+			if err != nil {
+				http.Error(w, "invalid id", http.StatusBadRequest)
+				return
+			}
+			var filePath string
+			if err := db.QueryRow(`SELECT path FROM media WHERE id = ?`, id).Scan(&filePath); err != nil {
+				http.Error(w, "not found", http.StatusNotFound)
+				return
+			}
+			t.serve(w, r, id, filePath)
 		}
-		thumb.serve(w, r, id)
-	})
+	}
+
+	// GET /api/thumbnail/{id} — 200px wide JPEG for the grid.
+	mux.HandleFunc("GET /api/thumbnail/{id}", serveMediaImage(thumb))
+
+	// GET /api/preview/{id} — JPEG up to 2048px for full-screen viewing. Browsers
+	// cannot display HEIC originals, so viewers use this instead of /api/stream.
+	mux.HandleFunc("GET /api/preview/{id}", serveMediaImage(preview))
 
 	// ── Movies & TV ───────────────────────────────────────────────────────────
 
@@ -432,7 +433,7 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, gpthPath string, 
 			http.Error(w, "invalid id", http.StatusBadRequest)
 			return
 		}
-		movieThumb.serve(w, r, id)
+		movieThumb.serve(w, r, id, "")
 	})
 
 	// ── Google Takeout import ─────────────────────────────────────────────────

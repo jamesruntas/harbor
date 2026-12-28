@@ -1,10 +1,11 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
+import { QRCodeSVG } from 'qrcode.react'
 import {
   GetMedia, GetMonths, GetSettings, SaveSettings,
   IndexFolder, GetIndexStatus, PickFolder,
   GetMovies, IndexMovies, GetMoviesStatus,
   StartTakeout, GetTakeoutStatus, ConfirmTakeout, CancelTakeout,
-  GetBackupDrives, GetBackupStatus, StartBackup,
+  GetBackupDrives, GetBackupStatus, StartBackup, GetPairing,
 } from '../wailsjs/go/main/App'
 
 const MONTH_NAMES = [
@@ -45,6 +46,13 @@ function isVideo(filename) {
   return /\.(mp4|mov)$/i.test(filename)
 }
 
+const PAGE_SIZE = 100 // fixed by the server
+
+// Thumbnails are cached forever by URL. Bump the version when the server changes
+// how they are made (v2: whole HEIC picture instead of one tile).
+const thumbnailUrl = id => `http://127.0.0.1:4242/api/thumbnail/${id}?v=2`
+const previewUrl   = id => `http://127.0.0.1:4242/api/preview/${id}`
+
 // ── Lightbox ──────────────────────────────────────────────────────────────────
 
 function Lightbox({ item, items, streamUrl, onClose, onPrev, onNext }) {
@@ -58,8 +66,8 @@ function Lightbox({ item, items, streamUrl, onClose, onPrev, onNext }) {
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose, onPrev, onNext])
 
-  const src = streamUrl(item.id)
-  const idx = items.indexOf(item)
+  // Match by id: a live refresh replaces the item objects while the viewer is open.
+  const idx = items.findIndex(i => i.id === item.id)
   const forceVideo = !('date_taken' in item) // movies always video
 
   return (
@@ -73,9 +81,9 @@ function Lightbox({ item, items, streamUrl, onClose, onPrev, onNext }) {
       )}
       <div className="lb-content" onClick={e => e.stopPropagation()}>
         {(forceVideo || isVideo(item.filename)) ? (
-          <video key={item.id} className="lb-media" controls autoPlay src={src} />
+          <video key={item.id} className="lb-media" controls autoPlay src={streamUrl(item.id)} />
         ) : (
-          <img className="lb-media" src={src} alt={item.filename} />
+          <img key={item.id} className="lb-media" src={previewUrl(item.id)} alt={item.filename} />
         )}
         <div className="lb-info">
           <span className="lb-name">{item.filename}</span>
@@ -83,6 +91,37 @@ function Lightbox({ item, items, streamUrl, onClose, onPrev, onNext }) {
           {item.model && <span className="lb-camera">{item.model}</span>}
           {item.size && <span className="lb-date">{formatSize(item.size)}</span>}
         </div>
+      </div>
+    </div>
+  )
+}
+
+// ── iPhone pairing code ───────────────────────────────────────────────────────
+
+function PairingCode() {
+  const [pairing, setPairing] = useState(null) // { code, lanUrl } or { error }
+
+  useEffect(() => {
+    GetPairing().then(raw => {
+      const { lan_url, token, error } = JSON.parse(raw)
+      if (error) throw new Error(error)
+      if (!token || !lan_url || lan_url.includes('localhost')) {
+        setPairing({ error: 'Connect this PC to your home network, then reopen Settings to get a pairing code.' })
+      } else {
+        setPairing({ code: raw, lanUrl: lan_url })
+      }
+    }).catch(() => setPairing({ error: 'Could not get a pairing code. Restart Harbor and try again.' }))
+  }, [])
+
+  if (!pairing) return null
+  if (pairing.error) return <p className="setting-hint">{pairing.error}</p>
+  return (
+    <div className="pairing">
+      <QRCodeSVG value={pairing.code} size={168} level="M" marginSize={4} title="iPhone pairing code" />
+      <div className="pairing-text">
+        <p>In the Harbor app on your iPhone, choose <strong>Scan QR</strong> and point the camera here.</p>
+        <p>Both devices need to be on the same Wi-Fi. This PC is at <strong>{pairing.lanUrl}</strong>.</p>
+        <p>The code contains your access token, so don't share a picture of it.</p>
       </div>
     </div>
   )
@@ -191,12 +230,15 @@ function SettingsModal({ settings, onSave, onClose }) {
           </div>
           <p className="setting-hint">ExifTool and FFmpeg must be in this folder. Changes take effect on restart.</p>
 
+          <label className="setting-label" style={{ marginTop: 16 }}>Pair iPhone</label>
+          <PairingCode />
+
           <label className="setting-label" style={{ marginTop: 16 }}>Remote Access Token</label>
           <div className="setting-row">
             <input className="setting-input" value={token} readOnly style={{ fontFamily: 'monospace', fontSize: 12 }} />
             <button className="setting-pick" onClick={copyToken}>{copied ? 'Copied!' : 'Copy'}</button>
           </div>
-          <p className="setting-hint">Use this token to authenticate the iOS app over Tailscale.</p>
+          <p className="setting-hint">To pair without the camera, enter this token in the iPhone app under Manual.</p>
 
           {error && <p className="setting-error">{error}</p>}
         </div>
@@ -480,7 +522,7 @@ function MoviesTab({ settings, onOpenSettings }) {
     }, 1000)
   }
 
-  const selectedIdx = selected ? movies.indexOf(selected) : -1
+  const selectedIdx = selected ? movies.findIndex(m => m.id === selected.id) : -1
   const handlePrev = useCallback(() => {
     if (selectedIdx > 0) setSelected(movies[selectedIdx - 1])
   }, [selectedIdx, movies])
@@ -591,28 +633,54 @@ export default function App() {
   const [backing, setBacking]           = useState(false)
   const pollRef    = useRef(null)
   const backupPoll = useRef(null)
+  // Event and timer callbacks outlive the render that created them, so they read
+  // the current filter and loaded count from refs instead of stale state.
+  const filterRef  = useRef(filter)
+  const loadedRef  = useRef(0)
+  const requestRef = useRef(0) // latest load; older responses are ignored
 
-  async function loadMedia(f = filter, retries = 8) {
+  function showItems(next, newTotal) {
+    loadedRef.current = next.length
+    setItems(next)
+    setTotal(newTotal)
+  }
+
+  // Loads the current filter from the top, fetching at least `count` items.
+  async function loadMedia(count = PAGE_SIZE, retries = 8) {
+    const request = ++requestRef.current
+    const { year, month } = filterRef.current
     try {
-      const raw = await GetMedia(f.year, f.month, 0)
-      const page = JSON.parse(raw)
-      setItems(page.items)
-      setTotal(page.total)
+      let next = []
+      let page
+      do {
+        page = JSON.parse(await GetMedia(year, month, next.length))
+        if (request !== requestRef.current) return
+        next = [...next, ...page.items]
+      } while (page.items.length > 0 && next.length < Math.min(count, page.total))
+      showItems(next, page.total)
       setError(null)
       setLoading(false)
     } catch (e) {
-      if (retries > 0) setTimeout(() => loadMedia(f, retries - 1), 1000)
+      if (request !== requestRef.current) return
+      if (retries > 0) setTimeout(() => {
+        if (request === requestRef.current) loadMedia(count, retries - 1)
+      }, 1000)
       else { setError('Could not reach server.'); setLoading(false) }
     }
   }
 
+  // Reloads in place: same month, same number of pages.
+  function refreshLibrary() {
+    loadMedia(Math.max(PAGE_SIZE, loadedRef.current))
+    loadMonths()
+  }
+
   async function loadMore() {
+    const request = ++requestRef.current
     setLoadingMore(true)
     try {
-      const raw = await GetMedia(filter.year, filter.month, items.length)
-      const page = JSON.parse(raw)
-      setItems(prev => [...prev, ...page.items])
-      setTotal(page.total)
+      const page = JSON.parse(await GetMedia(filter.year, filter.month, items.length))
+      if (request === requestRef.current) showItems([...items, ...page.items], page.total)
     } finally {
       setLoadingMore(false)
     }
@@ -634,17 +702,22 @@ export default function App() {
 
   useEffect(() => {
     const es = new EventSource('http://127.0.0.1:4242/api/events')
+    let timer = null
     es.onmessage = e => {
       if (e.data === 'backup-done') { loadBackupStatus(); setBacking(false) }
-      else if (e.data !== 'movies-done') { loadMedia(); loadMonths() }
+      else if (e.data !== 'movies-done') {
+        // A phone sync sends one event per file; refresh at most twice a second.
+        if (!timer) timer = setTimeout(() => { timer = null; refreshLibrary() }, 500)
+      }
     }
-    return () => es.close()
+    return () => { clearTimeout(timer); es.close() }
   }, [])
 
   function handleFilter(f) {
+    filterRef.current = f
     setFilter(f)
     setLoading(true)
-    loadMedia(f)
+    loadMedia()
   }
 
   async function handleIndex() {
@@ -662,13 +735,12 @@ export default function App() {
         clearInterval(pollRef.current)
         pollRef.current = null
         setIndexing(false)
-        loadMedia()
-        loadMonths()
+        refreshLibrary()
       }
     }, 1000)
   }
 
-  const selectedIdx = selected ? items.indexOf(selected) : -1
+  const selectedIdx = selected ? items.findIndex(i => i.id === selected.id) : -1
   const handlePrev = useCallback(() => {
     if (selectedIdx > 0) setSelected(items[selectedIdx - 1])
   }, [selectedIdx, items])
@@ -757,10 +829,10 @@ export default function App() {
               <>
                 <div className="grid">
                   {items.map(item => (
-                    <div key={item.filename} className="card" onClick={() => setSelected(item)}>
+                    <div key={item.id} className="card" onClick={() => setSelected(item)}>
                       <div className="card-thumb">
                         <img
-                          src={`http://127.0.0.1:4242/api/thumbnail/${item.id}`}
+                          src={thumbnailUrl(item.id)}
                           alt={item.filename}
                           onError={e => { e.currentTarget.style.display = 'none' }}
                         />

@@ -19,6 +19,8 @@ export function GetMovies(arg1:number):Promise<string>;
 
 export function GetMoviesStatus():Promise<string>;
 
+export function GetPairing():Promise<string>;
+
 export function GetSettings():Promise<string>;
 
 export function GetTakeoutStatus():Promise<string>;

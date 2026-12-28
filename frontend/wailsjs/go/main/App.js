@@ -38,6 +38,10 @@ export function GetMoviesStatus() {
   return window['go']['main']['App']['GetMoviesStatus']();
 }
 
+export function GetPairing() {
+  return window['go']['main']['App']['GetPairing']();
+}
+
 export function GetSettings() {
   return window['go']['main']['App']['GetSettings']();
 }

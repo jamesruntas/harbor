@@ -230,6 +230,7 @@ Pre-build validation before writing production code. All critical items done.
 #### Server — iOS Readiness
 - [x] LAN access — server binds `0.0.0.0:4242`, Windows Firewall rule in place, plain HTTP (no TLS needed for native app)
 - [x] `GET /api/pairing` — returns `{lan_url, tailscale_url, token}` for QR pairing on first launch
+- [x] Pairing QR code displayed in Settings (encodes the `GET /api/pairing` response)
 - [x] Auth token displayed in Settings (copy button) for manual entry fallback
 - [x] Path traversal fix on `POST /api/upload` — `filepath.Base()` applied to client-supplied filename
 - [x] API documented in `API.md`
@@ -316,6 +317,7 @@ harbor.db              ← SQLite database
 settings.json          ← User settings (media_folder, backup_dest, api_token, ...)
 backup_state.json      ← Last successful backup timestamp
 thumbnails\            ← 200px JPEG thumbnails keyed by media DB id
+previews\              ← 2048px JPEG previews, made when a photo is first opened
 movie-thumbnails\      ← 200px JPEG thumbnails keyed by movies DB id
 tsnet-state\           ← Tailscale auth state (persisted across restarts)
 ```
@@ -338,6 +340,7 @@ server.exe
     ├── GET  /api/events                          → SSE stream (new-file, index-done, movies-done, backup-done)
     ├── GET  /api/stream/{id}                     → original file, range-request support
     ├── GET  /api/thumbnail/{id}                  → 200px JPEG
+    ├── GET  /api/preview/{id}                    → JPEG up to 2048px for full-screen viewing
     ├── GET  /api/movies?offset=N                 → paginated movie list
     ├── POST /api/movies/index                    → scan movies_folder, background job
     ├── GET  /api/movies/index/status             → {status, indexed, error}
@@ -369,6 +372,7 @@ http://harbor/                      → same API, auth via Bearer token header
 | `GetMonths()` | Proxies `GET /api/months` |
 | `IndexFolder(path string)` | Proxies `POST /api/index` |
 | `GetIndexStatus()` | Proxies `GET /api/index/status` |
+| `GetPairing()` | Proxies `GET /api/pairing` |
 | `GetSettings()` | Proxies `GET /api/settings` |
 | `SaveSettings(json string)` | Proxies `POST /api/settings` |
 | `PickFolder()` | Opens native OS folder picker dialog |
@@ -492,11 +496,17 @@ tailscale.com/tsnet               — Embedded Tailscale node
 
 - **Robocopy /E not /MIR** — `/MIR` mirrors deletions and will delete files from the backup that were removed from source. Always `/E`.
 
-- **FFmpeg HEIC thumbnailing** — use `-filter_complex "[0:v:0]scale=200:-1[out]" -map "[out]"` instead of `-vf "scale=200:-1"`. Selects first video stream explicitly; works universally across JPEG, PNG, HEIC, MP4, MOV.
+- **FFmpeg HEIC thumbnailing** — iPhone HEICs are a grid of 512px tiles. Use `-filter_complex "[0:g:0]scale=200:-1[out]" -map "[out]"` to get the whole picture; `[0:v:0]` gives only the top-left tile. Other formats have no stream group and use `[0:v:0]`. Needs a recent FFmpeg build.
+
+- **HEIC in the desktop viewer** — WebView2 cannot display HEIC, so the lightbox shows `/api/preview/{id}` instead of the original.
 
 - **Movie thumbnail reliability** *(known issue)* — FFmpeg first-frame extraction is reliable for MP4/MOV but fails silently on some MKV files. Fix: probe with `-ss 00:00:05` offset, retry on failure.
 
-- **File watcher is non-recursive** — watches the top-level media folder only. Subdirectories added after startup are not watched. Assumption: media folder is flat (Syncthing default layout).
+- **File watcher covers subfolders** — every folder under the media folder is watched, including ones created later. Folders starting with `.` (such as Syncthing's `.stversions`) are ignored. Files that arrive while Harbor is closed are only picked up by the Index button.
+
+- **Empty files are hidden** — 0-byte files are left on disk but kept out of the library. They appear once they have content.
+
+- **server.exe must be stripped** — TDM-GCC's debug sections make Windows reject the binary as "not a valid Win32 application". `server\cgo_windows.go` strips them on every build.
 
 - **Snapchat filenames** — iOS saves Snapchat videos with colons in filenames (reserved on Windows). Must sanitise at ingestion *(not yet implemented)*.
 

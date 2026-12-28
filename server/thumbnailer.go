@@ -1,29 +1,45 @@
 package main
 
 import (
+	"database/sql"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
 )
 
-// Thumbnailer generates and serves JPEG thumbnails via FFmpeg.
-// Thumbnails are cached as {id}.jpg in cacheDir and never regenerated
+const (
+	thumbScale = "200:-1"
+	// Long edge capped at 2048px; smaller originals are not upscaled.
+	previewScale = "w='min(2048,iw)':h='min(2048,ih)':force_original_aspect_ratio=decrease"
+)
+
+// Thumbnailer generates and serves scaled JPEGs via FFmpeg. It backs both the
+// grid thumbnails and the large previews.
+// Images are cached as {id}.jpg in cacheDir and never regenerated
 // unless the cache file is deleted.
 type Thumbnailer struct {
 	ffmpegPath string
 	cacheDir   string
+	scale      string        // FFmpeg scale filter arguments
 	sem        chan struct{} // limits concurrent FFmpeg processes
+
+	mu       sync.Mutex
+	inflight map[int64]chan struct{} // closed when that id finishes generating
 }
 
-func newThumbnailer(ffmpegPath, cacheDir string) *Thumbnailer {
+func newThumbnailer(ffmpegPath, cacheDir, scale string) *Thumbnailer {
 	os.MkdirAll(cacheDir, 0755)
 	return &Thumbnailer{
 		ffmpegPath: ffmpegPath,
 		cacheDir:   cacheDir,
+		scale:      scale,
 		sem:        make(chan struct{}, 4),
+		inflight:   map[int64]chan struct{}{},
 	}
 }
 
@@ -31,41 +47,159 @@ func (t *Thumbnailer) thumbPath(id int64) string {
 	return filepath.Join(t.cacheDir, fmt.Sprintf("%d.jpg", id))
 }
 
-// generateAsync fires thumbnail generation in a goroutine, respecting
-// the semaphore limit. Safe to call from the indexer hot path.
-func (t *Thumbnailer) generateAsync(id int64, sourcePath string) {
-	outPath := t.thumbPath(id)
-	if _, err := os.Stat(outPath); err == nil {
-		return // already cached
-	}
+func (t *Thumbnailer) cached(id int64) bool {
+	_, err := os.Stat(t.thumbPath(id))
+	return err == nil
+}
 
+// generateAsync fires generation in a goroutine, respecting the semaphore
+// limit. Safe to call from the indexer hot path.
+func (t *Thumbnailer) generateAsync(id int64, sourcePath string) {
+	if t.cached(id) {
+		return
+	}
 	t.sem <- struct{}{}
 	go func() {
 		defer func() { <-t.sem }()
-
-		// -filter_complex "[0:v:0]..." required for HEIC — see README gotchas.
-		// -vframes 1 extracts the first frame (works for video too).
-		cmd := exec.Command(t.ffmpegPath,
-			"-i", sourcePath,
-			"-filter_complex", "[0:v:0]scale=200:-1[out]",
-			"-map", "[out]",
-			"-vframes", "1",
-			"-q:v", "3",
-			outPath,
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			log.Printf("thumbnail failed for %s: %v\n%s", sourcePath, err, out)
-		}
+		t.generateOnce(id, sourcePath)
 	}()
 }
 
-// serve writes the cached thumbnail to the response, or 404 if not yet generated.
-func (t *Thumbnailer) serve(w http.ResponseWriter, r *http.Request, id int64) {
-	path := t.thumbPath(id)
-	if _, err := os.Stat(path); err != nil {
+// ensure generates the image if it is not cached yet and waits for it.
+func (t *Thumbnailer) ensure(id int64, sourcePath string) {
+	if t.cached(id) {
+		return
+	}
+	t.sem <- struct{}{}
+	defer func() { <-t.sem }()
+	t.generateOnce(id, sourcePath)
+}
+
+// generateOnce generates the image unless it is already cached. If another
+// goroutine is generating the same id, it waits for that one instead.
+func (t *Thumbnailer) generateOnce(id int64, sourcePath string) {
+	t.mu.Lock()
+	if done, busy := t.inflight[id]; busy {
+		t.mu.Unlock()
+		<-done
+		return
+	}
+	done := make(chan struct{})
+	t.inflight[id] = done
+	t.mu.Unlock()
+
+	defer func() {
+		t.mu.Lock()
+		delete(t.inflight, id)
+		t.mu.Unlock()
+		close(done)
+	}()
+
+	if !t.cached(id) {
+		t.generate(id, sourcePath)
+	}
+}
+
+func isHEIC(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	return ext == ".heic" || ext == ".heif"
+}
+
+func (t *Thumbnailer) generate(id int64, sourcePath string) {
+	// iPhone HEICs are stored as a grid of 512px tiles. [0:g:0] is the assembled
+	// picture; [0:v:0] would be only its top-left tile. HEICs without a grid have
+	// no stream group, so fall back to the first video stream for those.
+	inputs := []string{"0:v:0"}
+	if isHEIC(sourcePath) {
+		inputs = []string{"0:g:0", "0:v:0"}
+	}
+
+	// Write to a temp name so a half-written file is never served.
+	outPath := t.thumbPath(id)
+	tmpPath := filepath.Join(t.cacheDir, fmt.Sprintf("%d.tmp.jpg", id))
+	defer os.Remove(tmpPath)
+
+	for _, input := range inputs {
+		// -vframes 1 extracts the first frame (works for video too).
+		cmd := exec.Command(t.ffmpegPath,
+			"-y",
+			"-i", sourcePath,
+			"-filter_complex", "["+input+"]scale="+t.scale+"[out]",
+			"-map", "[out]",
+			"-vframes", "1",
+			"-q:v", "3",
+			tmpPath,
+		)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			err = os.Rename(tmpPath, outPath)
+		}
+		if err == nil {
+			return
+		}
+		log.Printf("thumbnail failed for %s [%s]: %v\n%s", sourcePath, input, err, out)
+	}
+}
+
+// serve writes the image to the response, generating it first if needed.
+// sourcePath may be empty, in which case only an already cached image is served.
+func (t *Thumbnailer) serve(w http.ResponseWriter, r *http.Request, id int64, sourcePath string) {
+	if sourcePath != "" {
+		t.ensure(id, sourcePath)
+	}
+	if !t.cached(id) {
 		http.NotFound(w, r)
 		return
 	}
 	w.Header().Set("Cache-Control", "max-age=31536000, immutable")
-	http.ServeFile(w, r, path)
+	http.ServeFile(w, r, t.thumbPath(id))
+}
+
+// refreshThumbnails deletes HEIC thumbnails made before the whole picture was
+// used (they show a single tile), once, then fills in any missing thumbnails,
+// newest first. It works through them one at a time to leave FFmpeg slots free
+// for images the user is looking at.
+func refreshThumbnails(db *sql.DB, thumb *Thumbnailer) {
+	rows, err := db.Query(`SELECT id, path FROM media ORDER BY date_taken DESC`)
+	if err != nil {
+		log.Printf("thumbnails: cannot list media: %v", err)
+		return
+	}
+	type entry struct {
+		id   int64
+		path string
+	}
+	var entries []entry
+	for rows.Next() {
+		var e entry
+		if rows.Scan(&e.id, &e.path) == nil {
+			entries = append(entries, e)
+		}
+	}
+	rows.Close()
+
+	marker := filepath.Join(thumb.cacheDir, ".heic-whole-picture")
+	if _, err := os.Stat(marker); os.IsNotExist(err) {
+		for _, e := range entries {
+			if isHEIC(e.path) {
+				os.Remove(thumb.thumbPath(e.id))
+			}
+		}
+		if err := os.WriteFile(marker, nil, 0644); err != nil {
+			log.Printf("thumbnails: cannot write %s: %v", marker, err)
+		}
+	}
+
+	go func() {
+		made := 0
+		for _, e := range entries {
+			if !thumb.cached(e.id) {
+				thumb.ensure(e.id, e.path)
+				made++
+			}
+		}
+		if made > 0 {
+			log.Printf("thumbnails: processed %d missing thumbnails", made)
+		}
+	}()
 }

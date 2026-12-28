@@ -111,6 +111,18 @@ func (a *App) SaveSettings(jsonStr string) string {
 	return string(body)
 }
 
+// GetPairing returns what the iPhone app needs to connect, as the JSON string that
+// goes into the pairing QR code: {"lan_url","tailscale_url","token"}.
+func (a *App) GetPairing() string {
+	resp, err := http.Get(serverBase + "/api/pairing")
+	if err != nil {
+		return `{"error":"server unreachable"}`
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return strings.TrimSpace(string(body))
+}
+
 // GetMonths returns the list of year/month buckets as a JSON string.
 func (a *App) GetMonths() string {
 	resp, err := http.Get(serverBase + "/api/months")

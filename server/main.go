@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -53,6 +54,15 @@ func dedupLogger() logger.Logf {
 
 func main() {
 	dataDir := appDataDir()
+
+	// Mirror all log output to a file so production builds aren't silent on failure.
+	// Tail this file to debug installer/production issues: %AppData%\Harbor\server.log
+	if f, err := os.OpenFile(filepath.Join(dataDir, "server.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644); err == nil {
+		mw := io.MultiWriter(os.Stderr, f)
+		log.SetOutput(mw)
+		defer f.Close()
+	}
+
 	log.Printf("data directory: %s", dataDir)
 
 	cfg := newSettingsStore()
@@ -66,21 +76,26 @@ func main() {
 
 	dbPath        := filepath.Join(dataDir, "harbor.db")
 	thumbDir      := filepath.Join(dataDir, "thumbnails")
+	previewDir    := filepath.Join(dataDir, "previews")
 	movieThumbDir := filepath.Join(dataDir, "movie-thumbnails")
 	tsnetDir      := filepath.Join(dataDir, "tsnet-state")
 
 	db         := initDB(dbPath)
-	thumb      := newThumbnailer(ffmpegPath, thumbDir)
-	movieThumb := newThumbnailer(ffmpegPath, movieThumbDir)
+	thumb      := newThumbnailer(ffmpegPath, thumbDir, thumbScale)
+	preview    := newThumbnailer(ffmpegPath, previewDir, previewScale)
+	movieThumb := newThumbnailer(ffmpegPath, movieThumbDir, thumbScale)
 	broker     := newBroker()
 	bj         := newBackupJob(dataDir)
+
+	removeEmptyFiles(db)
+	refreshThumbnails(db, thumb)
 
 	if err := startWatcher(s.MediaFolder, exiftoolPath, db, thumb, broker); err != nil {
 		log.Printf("watcher disabled: %v", err)
 	}
 
 	mux := http.NewServeMux()
-	registerHandlers(mux, exiftoolPath, gpthPath, cfg, db, thumb, movieThumb, broker, bj)
+	registerHandlers(mux, exiftoolPath, gpthPath, cfg, db, thumb, preview, movieThumb, broker, bj)
 	handler := AuthMiddleware(cfg.get().APIToken, mux)
 
 	// Local listener — used by the Wails UI

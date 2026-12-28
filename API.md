@@ -16,7 +16,7 @@ The token is in `%AppData%\Harbor\settings.json` → `api_token`. Display it in 
 | Scenario | How |
 |---|---|
 | Wails desktop UI | Loopback (`127.0.0.1`) — no token required |
-| iOS app (LAN) | `Authorization: Bearer <token>` header |
+| iOS app (LAN) | `Authorization: Bearer <token>` header, including image and video requests — a token in the URL is not accepted |
 | iOS app (remote) | `Authorization: Bearer <token>` header over Tailscale |
 | Browser (any) | ❌ Always `401 Unauthorized` — browsers cannot set `Authorization` headers on plain URL navigation. This is expected. The server has no web UI for external clients; that is the iOS app's job. |
 
@@ -77,7 +77,15 @@ All year/month buckets that have media, newest first. Used to build a date sideb
 
 ### `GET /api/thumbnail/{id}`
 
-200×200px JPEG thumbnail. `Cache-Control: immutable` — safe to cache indefinitely by ID.
+200px wide JPEG thumbnail, original aspect ratio. Generated on first request if it doesn't exist yet. `Cache-Control: immutable` — safe to cache indefinitely by ID.
+
+**Path param:** `id` — media item ID from `/api/media`
+
+---
+
+### `GET /api/preview/{id}`
+
+JPEG for full-screen viewing, up to 2048px on the long edge, rotated upright. Generated on first request, then cached on disk. Use this rather than `/api/stream` to show photos: it is much smaller, and browsers cannot display HEIC originals.
 
 **Path param:** `id` — media item ID from `/api/media`
 
@@ -220,7 +228,7 @@ Returns the LAN URL, Tailscale remote URL, and API token — encoded into the pa
 }
 ```
 
-The iOS app scans the QR once, stores `lan_url`, `tailscale_url`, and `token` in Keychain. On each request it tries LAN first, falls back to Tailscale if unreachable.
+The iOS app scans the QR once, stores `lan_url`, `tailscale_url`, and `token` in Keychain. It checks LAN first, falls back to Tailscale if unreachable, and re-checks every 30 seconds.
 
 ---
 
