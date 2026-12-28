@@ -312,6 +312,43 @@ function Sidebar({ months, filter, onFilter }) {
 
 // ── Takeout Modal ──────────────────────────────────────────────────────────────
 
+// Everything the user should know about an import beyond the photos it adds.
+function TakeoutReport({ status }) {
+  const zips = status.failed_zips || []
+  const files = status.failed_files || []
+  const unsupported = Object.entries(status.unsupported || {})
+  const unsupportedCount = unsupported.reduce((sum, [, n]) => sum + n, 0)
+
+  return (
+    <>
+      {zips.length > 0 && (
+        <div className="takeout-warning">
+          <strong>{zips.length === 1 ? '1 ZIP file' : `${zips.length} ZIP files`} could not be read completely</strong>
+          <ul>{zips.map(z => <li key={z.name}><b>{z.name}</b>: {z.reason}</li>)}</ul>
+          <p>Download {zips.length === 1 ? 'it' : 'them'} again and repeat the import. Photos you already have are skipped.</p>
+        </div>
+      )}
+      {files.length > 0 && (
+        <div className="takeout-warning">
+          <strong>{files.length === 1 ? '1 file' : `${files.length} files`} could not be copied</strong>
+          <ul>{files.slice(0, 10).map(f => <li key={f}>{f}</li>)}</ul>
+          {files.length > 10 && <p>The full list is in server.log.</p>}
+        </div>
+      )}
+      <ul className="takeout-notes">
+        {status.other_count > 0 && (
+          <li>{status.other_count} of the new files share a name and time with one you have, but the contents differ. Both are kept.</li>
+        )}
+        {unsupportedCount > 0 && (
+          <li>{unsupportedCount} left out because Harbor can't show them yet: {unsupported.map(([ext, n]) => `${ext} (${n})`).join(', ')}</li>
+        )}
+        {status.trash_count > 0 && <li>{status.trash_count} left out because they are in Google's trash</li>}
+        {status.empty_count > 0 && <li>{status.empty_count} left out because they are empty in the export</li>}
+      </ul>
+    </>
+  )
+}
+
 function TakeoutModal({ onClose }) {
   const [status, setStatus] = useState(null)
   const pollRef = useRef(null)
@@ -339,7 +376,20 @@ function TakeoutModal({ onClose }) {
     }, 800)
   }
 
-  useEffect(() => () => { if (pollRef.current) clearInterval(pollRef.current) }, [])
+  // An import keeps running when this window is closed, so pick it up again.
+  useEffect(() => {
+    let open = true
+    GetTakeoutStatus().then(raw => {
+      const s = JSON.parse(raw)
+      if (!open || pollRef.current || ['idle', 'done', 'error'].includes(s.phase)) return
+      setStatus(s)
+      startPolling()
+    })
+    return () => {
+      open = false
+      if (pollRef.current) clearInterval(pollRef.current)
+    }
+  }, [])
 
   async function handleConfirm() {
     await ConfirmTakeout()
@@ -372,8 +422,8 @@ function TakeoutModal({ onClose }) {
             <div className="takeout-start">
               <p className="takeout-desc">
                 Select the folder containing your Google Takeout ZIP files.
-                Harbor will extract them, reconcile metadata using GPTH, and
-                import new photos into your Phone Media library.
+                Harbor compares every photo with your library, then shows you
+                what it found before it adds anything.
               </p>
               <button className="index-btn" style={{ marginTop: 16 }} onClick={pickAndStart}>
                 Select Takeout Folder
@@ -386,10 +436,10 @@ function TakeoutModal({ onClose }) {
             <div className="takeout-progress">
               <div className="spinner" />
               <p className="takeout-phase-label">
-                {phase === 'extracting' ? 'Extracting ZIPs' : 'Processing with GPTH'}
+                {phase === 'extracting' ? 'Extracting ZIPs' : 'Comparing with your library'}
               </p>
               <p className="takeout-message">{status.message}</p>
-              {phase === 'extracting' && status.total > 0 && (
+              {status.total > 0 && (
                 <div className="progress-bar">
                   <div className="progress-fill" style={{ width: `${(status.progress / status.total) * 100}%` }} />
                 </div>
@@ -402,14 +452,21 @@ function TakeoutModal({ onClose }) {
             <div className="takeout-preview">
               <div className="preview-stat new">
                 <span className="preview-num">{status.new_count}</span>
-                <span className="preview-label">new photos ready to import</span>
+                <span className="preview-label">new photos and videos to add</span>
               </div>
+              {status.fill_count > 0 && (
+                <div className="preview-stat new">
+                  <span className="preview-num">{status.fill_count}</span>
+                  <span className="preview-label">empty files in your library to fill in</span>
+                </div>
+              )}
               {status.dup_count > 0 && (
                 <div className="preview-stat dup">
                   <span className="preview-num">{status.dup_count}</span>
-                  <span className="preview-label">already in your library — skipped</span>
+                  <span className="preview-label">already in your library, skipped</span>
                 </div>
               )}
+              <TakeoutReport status={status} />
             </div>
           )}
 
@@ -429,7 +486,10 @@ function TakeoutModal({ onClose }) {
 
           {/* Done */}
           {phase === 'done' && (
-            <p className="takeout-done">{status.message}</p>
+            <>
+              <p className="takeout-done">{status.message}</p>
+              <TakeoutReport status={status} />
+            </>
           )}
 
           {/* Error */}
@@ -442,8 +502,8 @@ function TakeoutModal({ onClose }) {
         {phase === 'preview' && (
           <div className="modal-footer">
             <button className="index-btn secondary" onClick={handleCancel}>Cancel</button>
-            <button className="index-btn" onClick={handleConfirm} disabled={status.new_count === 0}>
-              Import {status.new_count} photos
+            <button className="index-btn" onClick={handleConfirm} disabled={status.new_count + status.fill_count === 0}>
+              Import {status.new_count + status.fill_count} files
             </button>
           </div>
         )}

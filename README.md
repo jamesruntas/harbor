@@ -54,7 +54,7 @@ A single `.exe` installer that sets up a complete native media server:
 - Movie and TV library with automatic metadata (FFmpeg + TMDB API)
 - File sync from iPhone (custom HTTPS V1, embedded Syncthing V2)
 - Remote access with no router config (tsnet — Tailscale's embeddable Go library)
-- Google Takeout importer (native GPTH-equivalent logic built in)
+- Google Takeout importer (reads Google's date files itself, no extra tool)
 - Dashboard UI (Wails + React)
 
 ### iOS App
@@ -69,7 +69,7 @@ A single app replacing Möbius Sync + Tailscale + Immich + Jellyfin:
 Built natively into the Windows app. Four steps:
 1. **Guided Takeout request** — annotated in-app walkthrough of takeout.google.com
 2. **Drag and drop ZIPs** — user drops entire Takeout folder, app handles extraction
-3. **Automated JSON reconciliation** — native GPTH-equivalent logic, runs silently
+3. **Automated JSON reconciliation** — built in, runs silently
 4. **Preview before import** — shows what will be imported, flags duplicates, never auto-deletes
 
 Privacy angle: the app never connects to Google. User retrieves their own data, hands it to the app, processed entirely offline.
@@ -184,10 +184,13 @@ Pre-build validation before writing production code. All critical items done.
 
 #### Google Takeout Importer
 - [x] ZIP extraction — extracts all ZIPs in a selected folder into a temp workspace
-- [x] GPTH integration — runs `gpth.exe --albums nothing` to reconcile JSON sidecars and restore EXIF dates/GPS
-- [x] Duplicate detection — filename + DB lookup; flags files already in the library
+- [x] Capture dates and original names read from Google's JSON sidecars (`.supplemental-metadata.json` and the older `.json`). GPTH is no longer used: 3.4.3 does not know the newer names and drops album-only photos
+- [x] Damaged or incomplete ZIPs — everything readable is still imported; each failed ZIP is listed with the reason
+- [x] Empty library files — 0-byte files left by the phone sync are filled in by the photo with the same name and capture time
+- [x] Duplicate detection — compares file contents (SHA-256), whatever the file name; the preview also counts files that share a name and time but differ in content
 - [x] Preview before import — shows new count vs duplicate count, user confirms or cancels
-- [x] Non-destructive — originals never modified; new files copied flat into `media_folder`, temp workspace cleaned up
+- [x] Non-destructive — only files that are 0 bytes are ever replaced; new files copied flat into `media_folder`, each copy verified, temp workspace cleaned up
+- [x] Google's trash and file types Harbor can't show (GIF, WebP, …) are left out and counted in the preview
 - [x] Indexed automatically after copy — ExifTool runs on imported files, thumbnails generated
 - [x] SSE refresh — grid updates automatically when import completes
 - [ ] In-app guided Takeout request walkthrough *(deferred to Phase 3 polish)*
@@ -215,7 +218,7 @@ Pre-build validation before writing production code. All critical items done.
 
 #### Installer
 - [ ] Inno Setup installer
-- [ ] ExifTool + FFmpeg + GPTH bundled in `tools\` alongside server.exe
+- [ ] ExifTool + FFmpeg bundled in `tools\` alongside server.exe
 - [ ] First-run onboarding wizard
 
 #### iOS Upload Receiver *(pulled forward)*
@@ -301,7 +304,8 @@ harbor\                          ← Wails UI binary (Go 1.23)
     ├── settings.go              ← Settings struct, load/save settings.json
     ├── indexer.go               ← ExifTool integration, filepath.Walk, DB inserts
     ├── movies.go                ← Movie filesystem scanner (no ExifTool)
-    ├── takeout.go               ← Google Takeout import: extract ZIPs → GPTH → preview → copy → index
+    ├── takeout.go               ← Google Takeout import job: extract ZIPs → compare → preview → copy → index
+    ├── takeout_files.go         ← ZIP checks, Google sidecars, matching against the library, verified copy
     ├── backup.go                ← Robocopy backup job, drive detection, backup_state.json persistence
     ├── thumbnailer.go           ← FFmpeg thumbnail generation, 4-worker pool, cache
     ├── watcher.go               ← fsnotify file watcher, 2-second debounce per file
@@ -349,7 +353,7 @@ server.exe
     ├── GET  /api/settings                        → current settings JSON
     ├── POST /api/settings                        → update and persist settings
     ├── POST /api/takeout/start                   → begin Takeout import (folder of ZIPs)
-    ├── GET  /api/takeout/status                  → {phase, progress, new_count, dup_count, error}
+    ├── GET  /api/takeout/status                  → {phase, progress, new_count, fill_count, dup_count, failed_zips, failed_files, error, …}
     ├── POST /api/takeout/confirm                 → approve preview, begin file copy
     ├── POST /api/takeout/cancel                  → cancel at preview, clean up temp files
     ├── POST /api/upload                          → receive single file from iOS (multipart), index immediately
@@ -428,7 +432,7 @@ CREATE TABLE IF NOT EXISTS movies (
 
 ```powershell
 # Terminal 1 — build and start the server
-$env:HARBOR_TOOLS = "C:\path\to\HarborTools"   # folder containing exiftool.exe, ffmpeg.exe, gpth.exe
+$env:HARBOR_TOOLS = "C:\path\to\HarborTools"   # folder containing exiftool.exe, ffmpeg.exe
 $env:HARBOR_NO_TSNET = "1"                      # skip Tailscale auth in dev
 cd server
 go build -o server.exe .
@@ -455,7 +459,6 @@ After changing `app.go` or `main.go`: `wails dev` recompiles Go automatically.
 | Node | 22.x |
 | ExifTool | 13.53 |
 | FFmpeg | BtbN LGPL static build |
-| GPTH | Latest release — `gpth.exe` in `HarborTools\` |
 | TDM-GCC | Latest — required for go-sqlite3 CGO compilation |
 | Project path | `%USERPROFILE%\harbor` |
 | AppData path | `%APPDATA%\Harbor\` |
@@ -510,7 +513,9 @@ tailscale.com/tsnet               — Embedded Tailscale node
 
 - **Snapchat filenames** — iOS saves Snapchat videos with colons in filenames (reserved on Windows). Must sanitise at ingestion *(not yet implemented)*.
 
-- **Takeout duplicate detection is filename-based** — can miss duplicates with different filenames. Content-hash (xxHash of first 64 KB) would be more accurate — deferred.
+- **Takeout imports land in the synced folder** — `media_folder` is also the Syncthing folder, which syncs both ways, so imported files may be offered to the phone.
+
+- **Takeout needs free space in %TEMP%** — the whole export is extracted there before the preview, on top of the ZIPs and the final copies.
 
 - **tsnet-state is path-relative** — server sets `cmd.Dir` to its own directory. Do not move `server.exe` without also moving `tsnet-state\`.
 

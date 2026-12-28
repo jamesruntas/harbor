@@ -576,6 +576,28 @@ html, body, #app {
   padding: 12px 0;
 }
 
+.takeout-warning {
+  padding: 12px 14px;
+  border: 1px solid #e07070;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.takeout-warning ul,
+.takeout-notes {
+  margin: 6px 0;
+  padding-left: 18px;
+  color: var(--text-muted);
+}
+
+.takeout-warning p { color: var(--text-muted); }
+
+.takeout-notes { font-size: 13px; line-height: 1.6; }
+.takeout-notes:empty { display: none; }
+
 /* ── Movies tab ── */
 .movies-pane {
   flex: 1;

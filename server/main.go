@@ -70,8 +70,7 @@ func main() {
 
 	exiftoolPath := resolveToolPath("exiftool.exe", s.ToolsDir)
 	ffmpegPath   := resolveToolPath("ffmpeg.exe", s.ToolsDir)
-	gpthPath     := resolveToolPath("gpth.exe", s.ToolsDir)
-	log.Printf("tools: exiftool=%s  ffmpeg=%s  gpth=%s", exiftoolPath, ffmpegPath, gpthPath)
+	log.Printf("tools: exiftool=%s  ffmpeg=%s", exiftoolPath, ffmpegPath)
 	log.Printf("media folder: %s", s.MediaFolder)
 
 	dbPath        := filepath.Join(dataDir, "harbor.db")
@@ -95,7 +94,7 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	registerHandlers(mux, exiftoolPath, gpthPath, cfg, db, thumb, preview, movieThumb, broker, bj)
+	registerHandlers(mux, exiftoolPath, cfg, db, thumb, preview, movieThumb, broker, bj)
 	handler := AuthMiddleware(cfg.get().APIToken, mux)
 
 	// Local listener — used by the Wails UI

@@ -98,7 +98,7 @@ func uniquePath(dir, filename string) string {
 	}
 }
 
-func registerHandlers(mux *http.ServeMux, exiftoolPath string, gpthPath string, cfg *settingsStore, db *sql.DB, thumb, preview, movieThumb *Thumbnailer, broker *Broker, bj *backupJob) {
+func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStore, db *sql.DB, thumb, preview, movieThumb *Thumbnailer, broker *Broker, bj *backupJob) {
 	j := &job{status: "idle"}
 	tj := newTakeoutJob()
 
@@ -449,7 +449,7 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, gpthPath string, 
 			return
 		}
 		mediaFolder := cfg.get().MediaFolder
-		if err := tj.begin(req.Folder, gpthPath, mediaFolder, exiftoolPath, db, thumb, broker); err != nil {
+		if err := tj.begin(req.Folder, mediaFolder, exiftoolPath, db, thumb, broker); err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
