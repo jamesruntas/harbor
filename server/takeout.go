@@ -27,6 +27,7 @@ type takeoutJob struct {
 	plan       *importPlan  // set at preview
 	failedZips []zipFailure // ZIPs that could not be read completely
 	failed     []string     // photos that could not be copied
+	unsaved    int          // photos in the library whose date or other details could not be saved
 
 	confirmCh chan bool // preview gate: true=import, false=cancel
 	tempBase  string    // os.MkdirTemp root, removed on finish
@@ -57,6 +58,7 @@ func (t *takeoutJob) statusMap() map[string]any {
 		"unsupported":  plan.unsupported,
 		"failed_zips":  t.failedZips,
 		"failed_files": t.failed,
+		"unsaved_details": t.unsaved,
 		"album_count":  plan.albumCount,
 		"fav_count":    plan.favCount,
 		"detail_count": plan.detailCount,
@@ -81,6 +83,7 @@ func (t *takeoutJob) begin(
 	t.plan = nil
 	t.failedZips = nil
 	t.failed = nil
+	t.unsaved = 0
 	t.confirmCh = make(chan bool, 1)
 	t.tempBase = ""
 
@@ -245,7 +248,7 @@ func (t *takeoutJob) run(
 		delete(plan.details, f.src) // could not be copied
 	}
 
-	t.set("importing", "Saving albums, favourites and locations…")
+	t.set("importing", "Saving dates, albums, favourites and locations…")
 	unsaved := 0
 	for path, d := range plan.details {
 		err := saveDetails(db, path, d)
@@ -258,14 +261,12 @@ func (t *takeoutJob) run(
 			unsaved++
 		}
 	}
-	if unsaved > 0 {
-		t.mu.Lock()
-		t.failed = append(t.failed, fmt.Sprintf("Album, favourite or location details of %d photos could not be saved", unsaved))
-		t.mu.Unlock()
-	}
+	t.mu.Lock()
+	t.unsaved = unsaved
+	t.mu.Unlock()
 
 	message := fmt.Sprintf("%d photos and videos added, %d empty files filled in.", added, filled)
-	log.Printf("takeout: finished: %s %d failed", message, len(t.failed))
+	log.Printf("takeout: finished: %s %d failed, %d without their details", message, len(t.failed), unsaved)
 	t.cleanup()
 	t.set("done", message)
 	broker.publish("index-done")

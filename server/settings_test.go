@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,12 +11,26 @@ import (
 	"testing"
 )
 
+func TestSettingsRefuseABackupInsideThePhotos(t *testing.T) {
+	photos := t.TempDir()
+	store := &settingsStore{path: filepath.Join(t.TempDir(), "settings.json"), data: Settings{MediaFolder: photos, BackupDest: `E:\Backup`}}
+	mux := http.NewServeMux()
+	registerHandlers(mux, "", store, nil, nil, nil, nil, newMovieLibrary(nil, "", t.TempDir(), newBroker()), newLightVideos("", t.TempDir(), nil), newBroker(), &job{status: "idle"}, newBackupJob(t.TempDir(), nil))
+
+	body, _ := json.Marshal(map[string]string{"backup_dest": filepath.Join(photos, "Backup")})
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("POST", "/api/settings", bytes.NewReader(body)))
+	if w.Code != 400 || store.get().BackupDest != `E:\Backup` {
+		t.Errorf("got %d %s, destination is now %s", w.Code, w.Body, store.get().BackupDest)
+	}
+}
+
 func TestSavingSettingsKeepsWhatWasNotSent(t *testing.T) {
 	store := &settingsStore{path: filepath.Join(t.TempDir(), "settings.json"), data: Settings{
 		MediaFolder: `D:\Photos`, BackupDest: `E:\Backup`, APIToken: "secret", IPhoneAppDir: `D:\app`,
 	}}
 	mux := http.NewServeMux()
-	registerHandlers(mux, "", store, nil, nil, nil, nil, newMovieLibrary(nil, "", t.TempDir(), newBroker()), newLightVideos("", t.TempDir(), nil), newBroker(), &job{status: "idle"}, newBackupJob(t.TempDir()))
+	registerHandlers(mux, "", store, nil, nil, nil, nil, newMovieLibrary(nil, "", t.TempDir(), newBroker()), newLightVideos("", t.TempDir(), nil), newBroker(), &job{status: "idle"}, newBackupJob(t.TempDir(), nil))
 
 	body := `{"media_folder":"D:\\New","api_token":"","iphone_app_dir":"D:\\other"}`
 	w := httptest.NewRecorder()

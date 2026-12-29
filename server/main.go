@@ -60,7 +60,7 @@ func main() {
 	grid       := newThumbnailer(ffmpegPath, gridDir, gridScale)
 	preview    := newThumbnailer(ffmpegPath, previewDir, previewScale)
 	broker     := newBroker()
-	bj         := newBackupJob(dataDir)
+	bj         := newBackupJob(dataDir, db)
 	movies     := newMovieLibrary(db, ffmpegPath, dataDir, broker)
 	light      := newLightVideos(ffmpegPath, filepath.Join(dataDir, "light-videos"), db)
 

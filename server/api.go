@@ -3,6 +3,7 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -242,6 +243,10 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 			http.Error(w, "media_folder is required", http.StatusBadRequest)
 			return
 		}
+		if s.BackupDest != "" && isInside(s.BackupDest, s.MediaFolder) {
+			http.Error(w, errBackupInside.Error(), http.StatusBadRequest)
+			return
+		}
 		if err := cfg.set(s); err != nil {
 			http.Error(w, "save failed: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -430,10 +435,12 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 		json.NewEncoder(w).Encode(listDrives())
 	})
 
-	// GET /api/backup/status — current backup job state plus last successful backup time.
+	// GET /api/backup/status — the running or last backup, and what the backup in the
+	// folders from Settings holds.
 	mux.HandleFunc("GET /api/backup/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(bj.statusMap())
+		s := cfg.get()
+		json.NewEncoder(w).Encode(bj.statusMap(s.MediaFolder, s.BackupDest))
 	})
 
 	// POST /api/backup/start — kick off a Robocopy job from media_folder → backup_dest.
@@ -448,7 +455,11 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 			return
 		}
 		if err := bj.start(s.MediaFolder, s.BackupDest, broker); err != nil {
-			http.Error(w, err.Error(), http.StatusConflict)
+			status := http.StatusConflict
+			if errors.Is(err, errBackupInside) {
+				status = http.StatusBadRequest
+			}
+			http.Error(w, err.Error(), status)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

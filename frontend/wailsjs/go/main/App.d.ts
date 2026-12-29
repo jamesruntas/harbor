@@ -33,8 +33,4 @@ export function IndexMovies():Promise<string>;
 
 export function PickFolder():Promise<string>;
 
-export function SaveSettings(arg1:string):Promise<string>;
-
-export function StartBackup():Promise<string>;
-
 export function StartTakeout(arg1:string):Promise<string>;

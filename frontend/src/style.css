@@ -571,6 +571,12 @@ html, body, #root {
   margin-top: 12px;
 }
 
+.footer-error {
+  flex: 1;
+  margin: 0;
+  align-self: center;
+}
+
 .lb-unplayable { padding: 48px; color: #ccc; font-size: 14px; }
 
 /* ── Takeout modal ── */
@@ -819,11 +825,7 @@ html, body, #root {
 }
 
 .backup-sep {
-  color: #4a6a4a;
-}
-
-.backup-error-inline {
-  color: #e07070;
+  opacity: 0.6;
 }
 
 /* ── Drive chips in settings ─────────────────────────────────────────────── */

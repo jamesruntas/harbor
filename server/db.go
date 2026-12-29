@@ -12,7 +12,11 @@ func initDB(path string) *sql.DB {
 	abs, _ := filepath.Abs(path)
 	log.Printf("database: %s", abs)
 
-	db, err := sql.Open("sqlite3", path)
+	// The watcher, uploads and an import can all write at the same moment, and wait for
+	// each other for up to 30 seconds. A transaction that begins by reading can't wait:
+	// it fails at once when somebody else has written meanwhile. So each one asks for
+	// the right to write when it begins (immediate).
+	db, err := sql.Open("sqlite3", path+"?_txlock=immediate&_busy_timeout=30000")
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -178,22 +178,6 @@ func (a *App) GetSettings() string {
 	return string(body)
 }
 
-// SaveSettings sends updated settings to the server and returns the saved state.
-// Expects a JSON string matching the Settings struct: {"media_folder":"...","tools_dir":"..."}.
-func (a *App) SaveSettings(jsonStr string) string {
-	resp, err := a.http.Post(
-		serverBase+"/api/settings",
-		"application/json",
-		strings.NewReader(jsonStr),
-	)
-	if err != nil {
-		return fmt.Sprintf(`{"error":"%v"}`, err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	return string(body)
-}
-
 // GetPairing returns what the iPhone app needs to connect, as the JSON string that
 // goes into the pairing QR code: {"lan_url","tailscale_url","token"}.
 func (a *App) GetPairing() string {
@@ -363,17 +347,6 @@ func (a *App) GetBackupStatus() string {
 	resp, err := a.http.Get(serverBase + "/api/backup/status")
 	if err != nil {
 		return `{"status":"error","error":"server unreachable"}`
-	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
-	return string(b)
-}
-
-// StartBackup triggers a Robocopy backup from media_folder to backup_dest.
-func (a *App) StartBackup() string {
-	resp, err := a.http.Post(serverBase+"/api/backup/start", "", nil)
-	if err != nil {
-		return fmt.Sprintf(`{"error":"%v"}`, err)
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)

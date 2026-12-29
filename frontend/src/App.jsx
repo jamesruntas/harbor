@@ -1,11 +1,11 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { Fragment, useState, useEffect, useRef, useCallback } from 'react'
 import { QRCodeSVG } from 'qrcode.react'
 import {
-  CallServer, GetMonths, GetSettings, SaveSettings,
+  CallServer, GetMonths, GetSettings,
   IndexFolder, GetIndexStatus, PickFolder,
   GetMovies, IndexMovies, GetMoviesStatus,
   StartTakeout, GetTakeoutStatus, ConfirmTakeout, CancelTakeout,
-  GetBackupDrives, GetBackupStatus, StartBackup, GetPairing, GetPhoneApp,
+  GetBackupDrives, GetBackupStatus, GetPairing, GetPhoneApp,
 } from '../wailsjs/go/main/App'
 
 const MONTH_NAMES = [
@@ -273,6 +273,43 @@ function PairingCode() {
   )
 }
 
+// ── Backup bar ─────────────────────────────────────────────────────────────────
+
+// Says "2 copies" only when the backup in the chosen folder has everything.
+function BackupBar({ settings, status, error, onSettings }) {
+  if (!settings.backup_dest) return (
+    <div className="backup-warning-bar">
+      Only 1 copy of your phone media — no backup destination set.{' '}
+      <button className="backup-warning-link" onClick={onSettings}>Set up backup</button>
+    </div>
+  )
+  if (!status) return null
+
+  const photos = n => (n === 1 ? '1 photo or video' : `${n.toLocaleString()} photos and videos`)
+  const last = status.last_backup_at && `last backed up ${formatTimeAgo(status.last_backup_at)}`
+  const failed = error ? `The backup could not start: ${error}`
+    : status.status === 'error' && `The backup did not finish: ${status.error}`
+  const missing = [
+    status.new_files > 0 && `${photos(status.new_files)} not backed up yet`,
+    status.other_files > 0 && `${photos(status.other_files)} outside the photo folder ${status.other_files === 1 ? 'is' : 'are'} not part of the backup`,
+  ].filter(Boolean)
+
+  let parts
+  if (failed) parts = [failed, last]
+  else if (!last) parts = ['Harbor has no record of a full backup to this folder yet']
+  else if (missing.length) parts = [...missing, last]
+  else parts = ['2 copies', last, status.empty_files > 0 && `${status.empty_files === 1 ? '1 empty file' : `${status.empty_files} empty files`} left out`]
+
+  const complete = !failed && last && !missing.length
+  return (
+    <div className={complete ? 'backup-confidence-bar' : 'backup-warning-bar'}>
+      {parts.filter(Boolean).map((part, i) => (
+        <Fragment key={part}>{i > 0 && <span className="backup-sep">·</span>}<span>{part}</span></Fragment>
+      ))}
+    </div>
+  )
+}
+
 // ── Settings modal ─────────────────────────────────────────────────────────────
 
 // ── Opening the iPhone app ────────────────────────────────────────────────────
@@ -360,17 +397,14 @@ function SettingsModal({ settings, onSave, onClose }) {
     setSaving(true)
     setError(null)
     try {
-      const raw = await SaveSettings(JSON.stringify({
+      onSave(await call('POST', '/api/settings', {
         media_folder: mediaFolder,
         movies_folder: moviesFolder,
-        backup_dest: backupDest,
+        backup_dest: backupDest.trim(),
         tools_dir: toolsDir,
       }))
-      const result = JSON.parse(raw)
-      if (result.error) { setError(result.error); return }
-      onSave(result)
     } catch (e) {
-      setError(String(e))
+      setError(e.message)
     } finally {
       setSaving(false)
     }
@@ -437,11 +471,10 @@ function SettingsModal({ settings, onSave, onClose }) {
             <button className="setting-pick" onClick={copyToken}>{copied ? 'Copied!' : 'Copy'}</button>
           </div>
           <p className="setting-hint">To pair without the camera, enter this token in the iPhone app under Manual.</p>
-
-          {error && <p className="setting-error">{error}</p>}
         </div>
 
         <div className="modal-footer">
+          {error && <p className="setting-error footer-error" role="alert">{error}</p>}
           <button className="index-btn secondary" onClick={onClose}>Cancel</button>
           <button className="index-btn" onClick={handleSave} disabled={saving}>
             {saving ? 'Saving…' : 'Save'}
@@ -558,6 +591,12 @@ function TakeoutReport({ status }) {
           <strong>{files.length === 1 ? '1 file' : `${files.length} files`} could not be copied</strong>
           <ul>{files.slice(0, 10).map(f => <li key={f}>{f}</li>)}</ul>
           {files.length > 10 && <p>The full list is in server.log.</p>}
+        </div>
+      )}
+      {status.unsaved_details > 0 && (
+        <div className="takeout-warning">
+          <strong>{status.unsaved_details === 1 ? '1 photo is' : `${status.unsaved_details} photos are`} in your library, but without the details from Google</strong>
+          <p>The date, location, favorite or albums could be missing. Run the same import again to add them. Nothing is copied twice.</p>
         </div>
       )}
       <ul className="takeout-notes">
@@ -923,6 +962,7 @@ export default function App() {
   const [showTakeout, setShowTakeout]   = useState(false)
   const [backupStatus, setBackupStatus] = useState(null)
   const [backing, setBacking]           = useState(false)
+  const [backupError, setBackupError]   = useState(null)
   const pollRef    = useRef(null)
   const backupPoll = useRef(null)
   // Event and timer callbacks outlive the render that created them, so they read
@@ -965,6 +1005,7 @@ export default function App() {
     loadMedia(Math.max(PAGE_SIZE, loadedRef.current))
     loadMonths()
     loadAlbums()
+    loadBackupStatus() // new photos are not in the backup yet
   }
 
   async function loadAlbums() {
@@ -1067,8 +1108,14 @@ export default function App() {
 
   async function handleBackup() {
     setBacking(true)
-    await StartBackup()
-    // SSE backup-done will call loadBackupStatus and set backing=false
+    setBackupError(null)
+    try {
+      await call('POST', '/api/backup/start')
+      // The backup-done event ends this.
+    } catch (e) {
+      setBackupError(e.message)
+      setBacking(false)
+    }
   }
 
   const openAlbum = albums.find(a => a.id === filter.album)
@@ -1112,23 +1159,8 @@ export default function App() {
         </button>
       </div>
 
-      {tab === 'media' && settings && !settings.backup_dest && (
-        <div className="backup-warning-bar">
-          Only 1 copy of your phone media — no backup destination set.{' '}
-          <button className="backup-warning-link" onClick={() => setShowSettings(true)}>
-            Set up backup
-          </button>
-        </div>
-      )}
-      {tab === 'media' && settings?.backup_dest && backupStatus && (
-        <div className="backup-confidence-bar">
-          2 copies
-          <span className="backup-sep">·</span>
-          last backed up {formatTimeAgo(backupStatus.last_backup_at)}
-          {backupStatus.status === 'error' && (
-            <span className="backup-error-inline"> — error: {backupStatus.error}</span>
-          )}
-        </div>
+      {tab === 'media' && settings && (
+        <BackupBar settings={settings} status={backupStatus} error={backupError} onSettings={() => setShowSettings(true)} />
       )}
 
       <div className="body">
@@ -1214,7 +1246,7 @@ export default function App() {
       {showSettings && settings && (
         <SettingsModal
           settings={settings}
-          onSave={s => { setSettings(s); setShowSettings(false) }}
+          onSave={s => { setSettings(s); setShowSettings(false); setBackupError(null); loadBackupStatus() }}
           onClose={() => setShowSettings(false)}
         />
       )}

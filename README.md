@@ -109,7 +109,7 @@ With `iphone_app_dir`, Harbor also runs Expo and shows a code in Settings that o
 ## Good to know when changing the code
 
 - **HEIC:** iPhone photos are made of tiles. FFmpeg needs `[0:g:0]` to get the whole picture; `[0:v:0]` gives one corner. The Windows viewer can't show HEIC, so it uses `/api/preview`.
-- **Backup:** Robocopy runs with `/E`, never `/MIR`, which would delete from the backup. Exit codes 0 to 7 mean success.
+- **Backup:** Robocopy runs with `/E`, never `/MIR`, which would delete from the backup, and with `/MIN:1`, so a photo that became empty never replaces its good copy. The window says "2 copies" only when this photo folder was backed up to this destination and nothing new came since. Exit codes 0 to 7 mean success.
 - **Video times:** cameras store them in UTC, unlike photos. Harbor turns them into the local time (`server\videodates.go`).
 - **Empty files** are left on disk but hidden until they have content.
 - **`server\cgo_windows.go`** strips the debug data that makes Windows refuse to run the server.

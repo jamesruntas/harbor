@@ -66,14 +66,6 @@ export function PickFolder() {
   return window['go']['main']['App']['PickFolder']();
 }
 
-export function SaveSettings(arg1) {
-  return window['go']['main']['App']['SaveSettings'](arg1);
-}
-
-export function StartBackup() {
-  return window['go']['main']['App']['StartBackup']();
-}
-
 export function StartTakeout(arg1) {
   return window['go']['main']['App']['StartTakeout'](arg1);
 }
