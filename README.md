@@ -55,7 +55,7 @@ flowchart LR
   photos -->|copies, never deletes| backup
 ```
 
-`harbor.exe` is the window (Go, Wails and React). It starts `server\server.exe` (Go), which does the work and answers on port 4242. The iPhone uses the same server over home Wi-Fi, or through [Tailscale](https://tailscale.com) when away. Every request from another device needs the access token from Settings.
+`harbor.exe` is the window (Go, Wails and React). It starts `server\server.exe` (Go), which does the work and answers on port 4242. The iPhone uses the same server over home Wi-Fi, or through [Tailscale](https://tailscale.com) when away. Every request from another device needs the access token from Settings. So does any website open on the PC itself: only Harbor's own window gets in without it.
 
 The API is described in [API.md](API.md).
 

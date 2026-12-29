@@ -52,7 +52,7 @@ func (b *Broker) ServeSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	// The page in Harbor's window comes from this address, and may not read the
 	// events without permission.
-	w.Header().Set("Access-Control-Allow-Origin", "http://wails.localhost")
+	w.Header().Set("Access-Control-Allow-Origin", windowOrigin)
 
 	ch := b.subscribe()
 	defer b.unsubscribe(ch)

@@ -68,6 +68,53 @@ func TestWatchTreeCoversSubfoldersButNotHiddenOnes(t *testing.T) {
 	}
 }
 
+// Any website open in a browser on this PC can send requests to Harbor.
+func TestWebsitesOnThisPCNeedTheToken(t *testing.T) {
+	const own = "127.0.0.1:4242"
+	for _, c := range []struct {
+		name, host string
+		headers    map[string]string
+		want       bool
+	}{
+		{"harbor.exe", own, nil, true},
+		{"window, change", own, map[string]string{"Origin": "http://wails.localhost", "Sec-Fetch-Site": "cross-site"}, true},
+		{"window, picture", own, map[string]string{"Referer": "http://wails.localhost/", "Sec-Fetch-Site": "cross-site"}, true},
+		{"address typed by the user", own, map[string]string{"Sec-Fetch-Site": "none"}, true},
+		{"localhost by name", "localhost:4242", nil, true},
+		{"website, change", own, map[string]string{"Origin": "https://example.com"}, false},
+		{"website without a name, change", own, map[string]string{"Origin": "null"}, false},
+		{"website, picture", own, map[string]string{"Referer": "https://example.com/"}, false},
+		{"website that hides its name", own, map[string]string{"Sec-Fetch-Site": "cross-site"}, false},
+		{"website with a similar name", own, map[string]string{"Origin": "http://wails.localhost.example.com"}, false},
+		{"website with a similar name, picture", own, map[string]string{"Referer": "http://wails.localhost.example.com/"}, false},
+		{"another program's page on this PC", own, map[string]string{"Origin": "http://127.0.0.1:3000"}, false},
+		{"website that points its name at this PC", "example.com:4242", map[string]string{"Sec-Fetch-Site": "same-origin"}, false},
+		{"the same in an old browser", "example.com:4242", nil, false},
+		{"no name", "", nil, false},
+	} {
+		r := httptest.NewRequest("POST", "/api/settings", nil)
+		r.RemoteAddr, r.Host = "127.0.0.1:5000", c.host
+		for name, value := range c.headers {
+			r.Header.Set(name, value)
+		}
+		if got := fromHarborItself(r); got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// Without a token nobody else gets in, rather than everybody.
+func TestNoTokenLetsNoOtherDeviceIn(t *testing.T) {
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "192.168.1.5:1"
+	r.Header.Set("Authorization", "Bearer ")
+	w := httptest.NewRecorder()
+	AuthMiddleware("", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(w, r)
+	if w.Code != 401 {
+		t.Errorf("got %d, want 401", w.Code)
+	}
+}
+
 func TestAuthRequiresHeaderFromOtherDevices(t *testing.T) {
 	h := AuthMiddleware("secret", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	for _, c := range []struct {
@@ -80,7 +127,7 @@ func TestAuthRequiresHeaderFromOtherDevices(t *testing.T) {
 		{"desktop app", "127.0.0.1:1", "/", "", 200},
 	} {
 		r := httptest.NewRequest("GET", c.url, nil)
-		r.RemoteAddr = c.addr
+		r.RemoteAddr, r.Host = c.addr, "127.0.0.1:4242"
 		if c.header != "" {
 			r.Header.Set("Authorization", c.header)
 		}

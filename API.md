@@ -3,7 +3,7 @@
 Base URL (LAN): `http://<pc-ip>:4242`
 Base URL (remote): `http://<pc-tailscale-ip>:4242` *(through the PC's Tailscale app)*
 
-All non-loopback requests require:
+All requests except those from Harbor's own window require:
 ```
 Authorization: Bearer <api_token>
 ```
@@ -15,10 +15,11 @@ The token is in `%AppData%\Harbor\settings.json` → `api_token`. Display it in 
 
 | Scenario | How |
 |---|---|
-| Wails desktop UI | Loopback (`127.0.0.1`) — no token required |
+| Harbor's window and `harbor.exe` | Loopback (`127.0.0.1`), no token required |
+| Websites and other pages open on the same PC | Refused without the token. The server checks `Host`, `Origin`, `Referer` and `Sec-Fetch-Site`, because any website can send requests to this PC. |
 | iOS app (LAN) | `Authorization: Bearer <token>` header, including image and video requests — a token in the URL is not accepted |
 | iOS app (remote) | `Authorization: Bearer <token>` header over Tailscale |
-| Browser (any) | ❌ Always `401 Unauthorized` — browsers cannot set `Authorization` headers on plain URL navigation. This is expected. The server has no web UI for external clients; that is the iOS app's job. |
+| Browser on another device | ❌ Always `401 Unauthorized` — browsers cannot set `Authorization` headers on plain URL navigation. This is expected. The server has no web UI for external clients; that is the iOS app's job. |
 
 ---
 

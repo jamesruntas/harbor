@@ -68,8 +68,39 @@ func (j *job) start(folderPath string, exiftoolPath string, db *sql.DB, thumb *T
 	}()
 }
 
-// AuthMiddleware skips auth for loopback (Wails UI) and enforces bearer token
-// for all other connections (the iPhone, at home or through Tailscale).
+// windowOrigin is the address of the page in Harbor's window.
+const windowOrigin = "http://wails.localhost"
+
+// fromHarborItself reports whether a request comes from Harbor on this PC, which needs
+// no token. Coming from this PC is not enough: any website open in its browser can send
+// requests here too.
+func fromHarborItself(r *http.Request) bool {
+	addr, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if ip := net.ParseIP(addr); ip == nil || !ip.IsLoopback() {
+		return false
+	}
+	// Another name means that a website has pointed its own address at this PC. The
+	// browser would let it read the answers.
+	switch r.Host {
+	case "127.0.0.1:" + port, "localhost:" + port, "[::1]:" + port:
+	default:
+		return false
+	}
+	// Browsers name the page that asks: in Origin for changes, in Referer for pictures.
+	if origin := r.Header.Get("Origin"); origin != "" {
+		return origin == windowOrigin
+	}
+	if referer := r.Header.Get("Referer"); referer != "" {
+		return strings.HasPrefix(referer, windowOrigin+"/")
+	}
+	// A page can hide its name, but not that it is a page. Programs, such as harbor.exe,
+	// send none of these headers, and "none" is an address the user typed.
+	site := r.Header.Get("Sec-Fetch-Site")
+	return site == "" || site == "none"
+}
+
+// AuthMiddleware lets Harbor's own window in and asks everyone else for the token: the
+// iPhone, at home or through Tailscale, and any other page or program.
 func AuthMiddleware(token string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The key in these addresses stands in for the token, for one video only.
@@ -77,16 +108,11 @@ func AuthMiddleware(token string, next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		host, _, _ := net.SplitHostPort(r.RemoteAddr)
-		if host == "127.0.0.1" || host == "::1" {
+		if fromHarborItself(r) || token != "" && r.Header.Get("Authorization") == "Bearer "+token {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if token != "" && r.Header.Get("Authorization") != "Bearer "+token {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		next.ServeHTTP(w, r)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
 	})
 }
 
