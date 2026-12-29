@@ -97,7 +97,7 @@ func uniquePath(dir, filename string) string {
 	}
 }
 
-func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStore, db *sql.DB, thumb, preview, movieThumb *Thumbnailer, broker *Broker, j *job, bj *backupJob) {
+func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStore, db *sql.DB, thumb, grid, preview, movieThumb *Thumbnailer, broker *Broker, j *job, bj *backupJob) {
 	tj := newTakeoutJob()
 
 	// GET /api/media?year=0&month=0&offset=0 — paginated media list (100 per page).
@@ -290,8 +290,16 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 		}
 	}
 
-	// GET /api/thumbnail/{id} — 200px wide JPEG for the grid.
-	mux.HandleFunc("GET /api/thumbnail/{id}", serveMediaImage(thumb))
+	// GET /api/thumbnail/{id} — 200px wide JPEG for the grid. With ?size=large, 512px
+	// on the short edge, for the phone's sharper screen.
+	small, large := serveMediaImage(thumb), serveMediaImage(grid)
+	mux.HandleFunc("GET /api/thumbnail/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("size") == "large" {
+			large(w, r)
+			return
+		}
+		small(w, r)
+	})
 
 	// GET /api/preview/{id} — JPEG up to 2048px for full-screen viewing. Browsers
 	// cannot display HEIC originals, so viewers use this instead of /api/stream.
@@ -478,6 +486,8 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 	// ── iPhone upload ─────────────────────────────────────────────────────────
 
 	registerUploadHandlers(mux, cfg, &uploader{exiftoolPath: exiftoolPath, db: db, thumb: thumb, broker: broker}, tj.busy)
+
+	registerLibraryHandlers(mux, cfg, db, &mediaRemover{db: db, thumbs: []*Thumbnailer{thumb, grid, preview}, trash: recycle}, broker, tj.busy)
 
 	// ── Pairing ───────────────────────────────────────────────────────────────
 

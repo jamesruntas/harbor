@@ -75,12 +75,14 @@ func main() {
 
 	dbPath        := filepath.Join(dataDir, "harbor.db")
 	thumbDir      := filepath.Join(dataDir, "thumbnails")
+	gridDir       := filepath.Join(dataDir, "grid-thumbnails")
 	previewDir    := filepath.Join(dataDir, "previews")
 	movieThumbDir := filepath.Join(dataDir, "movie-thumbnails")
 	tsnetDir      := filepath.Join(dataDir, "tsnet-state")
 
 	db         := initDB(dbPath)
 	thumb      := newThumbnailer(ffmpegPath, thumbDir, thumbScale)
+	grid       := newThumbnailer(ffmpegPath, gridDir, gridScale)
 	preview    := newThumbnailer(ffmpegPath, previewDir, previewScale)
 	movieThumb := newThumbnailer(ffmpegPath, movieThumbDir, thumbScale)
 	broker     := newBroker()
@@ -90,7 +92,7 @@ func main() {
 		removeStaleUploads(s.MediaFolder)
 	}
 	removeEmptyFiles(db)
-	refreshThumbnails(db, thumb)
+	refreshThumbnails(db, thumb, grid)
 
 	if err := startWatcher(s.MediaFolder, exiftoolPath, db, thumb, broker); err != nil {
 		log.Printf("watcher disabled: %v", err)
@@ -104,7 +106,7 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	registerHandlers(mux, exiftoolPath, cfg, db, thumb, preview, movieThumb, broker, ij, bj)
+	registerHandlers(mux, exiftoolPath, cfg, db, thumb, grid, preview, movieThumb, broker, ij, bj)
 	handler := AuthMiddleware(cfg.get().APIToken, mux)
 
 	// Local listener — used by the Wails UI

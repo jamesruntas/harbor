@@ -75,9 +75,45 @@ All year/month buckets that have media, newest first. Used to build a date sideb
 
 ---
 
+### `GET /api/timeline`
+
+Every photo and video in one compact list, newest first, for a grid that scrolls through the whole library. Items without a believable date come last, with an empty date.
+
+**Query params:** `have` — the `version` of the list the client already has (optional)
+
+**Response**
+```json
+{
+  "version": "7f38d802ea61387",
+  "items": [[28050, "2026:12:28 18:20:46", 0]]
+}
+```
+
+Each item is `[id, date_taken, kind]`, where kind is `0` for a photo, `1` for a video and `2` for a GIF. If nothing changed since `have`, the answer is `{"version": "...", "unchanged": true}`.
+
+---
+
+### `GET /api/media/{id}`
+
+One item, with the size of the original in bytes and `taken`, its time in milliseconds since 1970.
+
+---
+
+### `POST /api/media/delete`
+
+Moves files to the Windows Recycle Bin and removes them from the library.
+
+**Body:** `{"ids": [28050, 28049]}`
+
+**Response:** `{"deleted": [28050], "failed": [{"id": 28049, "error": "..."}]}`
+
+`503` while a Google Takeout import is running.
+
+---
+
 ### `GET /api/thumbnail/{id}`
 
-200px wide JPEG thumbnail, original aspect ratio. Generated on first request if it doesn't exist yet. `Cache-Control: immutable` — safe to cache indefinitely by ID.
+200px wide JPEG thumbnail, original aspect ratio. With `?size=large` the short edge is 512px, for a grid with few columns on a sharp screen. Generated on first request if it doesn't exist yet. `Cache-Control: immutable` — safe to cache indefinitely by ID.
 
 **Path param:** `id` — media item ID from `/api/media`
 
@@ -205,6 +241,7 @@ Server-Sent Events stream. Connect once and keep open.
 | `index-done` | Background photo index job completed |
 | `movies-done` | Background movie index job completed |
 | `backup-done` | Robocopy backup job completed |
+| `deleted` | Photos or videos were deleted |
 
 **Usage (Swift)**
 ```swift

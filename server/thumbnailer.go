@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
@@ -14,6 +15,8 @@ import (
 
 const (
 	thumbScale = "200:-1"
+	// Short edge 512px, so a square crop is sharp; smaller originals are not upscaled.
+	gridScale = "w='if(gt(iw,ih),-2,min(512,iw))':h='if(gt(iw,ih),min(512,ih),-2)'"
 	// Long edge capped at 2048px; smaller originals are not upscaled.
 	previewScale = "w='min(2048,iw)':h='min(2048,ih)':force_original_aspect_ratio=decrease"
 )
@@ -66,11 +69,16 @@ func (t *Thumbnailer) generateAsync(id int64, sourcePath string) {
 }
 
 // ensure generates the image if it is not cached yet and waits for it.
-func (t *Thumbnailer) ensure(id int64, sourcePath string) {
+// It gives up if ctx ends first, such as when the phone has scrolled on.
+func (t *Thumbnailer) ensure(ctx context.Context, id int64, sourcePath string) {
 	if t.cached(id) {
 		return
 	}
-	t.sem <- struct{}{}
+	select {
+	case t.sem <- struct{}{}:
+	case <-ctx.Done():
+		return
+	}
 	defer func() { <-t.sem }()
 	t.generateOnce(id, sourcePath)
 }
@@ -154,7 +162,7 @@ func (t *Thumbnailer) generate(id int64, sourcePath string) {
 // sourcePath may be empty, in which case only an already cached image is served.
 func (t *Thumbnailer) serve(w http.ResponseWriter, r *http.Request, id int64, sourcePath string) {
 	if sourcePath != "" {
-		t.ensure(id, sourcePath)
+		t.ensure(r.Context(), id, sourcePath)
 	}
 	if !t.cached(id) {
 		if isWebImage(sourcePath) {
@@ -171,9 +179,9 @@ func (t *Thumbnailer) serve(w http.ResponseWriter, r *http.Request, id int64, so
 
 // refreshThumbnails deletes HEIC thumbnails made before the whole picture was
 // used (they show a single tile), once, then fills in any missing thumbnails,
-// newest first. It works through them one at a time to leave FFmpeg slots free
-// for images the user is looking at.
-func refreshThumbnails(db *sql.DB, thumb *Thumbnailer) {
+// newest first: all small ones, then the large ones for the phone. It works through
+// them one at a time to leave FFmpeg slots free for images the user is looking at.
+func refreshThumbnails(db *sql.DB, thumb, grid *Thumbnailer) {
 	rows, err := db.Query(`SELECT id, path FROM media ORDER BY date_taken DESC`)
 	if err != nil {
 		log.Printf("thumbnails: cannot list media: %v", err)
@@ -205,15 +213,18 @@ func refreshThumbnails(db *sql.DB, thumb *Thumbnailer) {
 	}
 
 	go func() {
-		made := 0
-		for _, e := range entries {
-			if !thumb.cached(e.id) {
-				thumb.ensure(e.id, e.path)
-				made++
+		for _, t := range []*Thumbnailer{thumb, grid} {
+			made := 0
+			for _, e := range entries {
+				// It may have been deleted since the list was made.
+				if _, err := os.Stat(e.path); err == nil && !t.cached(e.id) {
+					t.ensure(context.Background(), e.id, e.path)
+					made++
+				}
 			}
-		}
-		if made > 0 {
-			log.Printf("thumbnails: processed %d missing thumbnails", made)
+			if made > 0 {
+				log.Printf("thumbnails: processed %d missing images in %s", made, filepath.Base(t.cacheDir))
+			}
 		}
 	}()
 }
