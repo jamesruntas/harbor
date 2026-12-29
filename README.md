@@ -4,6 +4,18 @@ A free media server for Windows, for people who want their photos, videos and mo
 
 This repository holds the Windows app and its server. The iPhone app is in [harborapp](https://github.com/jamesruntas/harborapp).
 
+![The Harbor window: a photo library by month, with favorites and albums](portfolio/media/window-photos.jpg)
+
+<p>
+  <img src="portfolio/media/phone-years.jpg" width="19%" alt="iPhone: whole years of photos in one grid">
+  <img src="portfolio/media/phone-video.jpg" width="19%" alt="iPhone: a video playing">
+  <img src="portfolio/media/phone-albums.jpg" width="19%" alt="iPhone: favorites and albums">
+  <img src="portfolio/media/phone-movies.jpg" width="19%" alt="iPhone: movies and TV shows">
+  <img src="portfolio/media/phone-show.jpg" width="19%" alt="iPhone: a show with its seasons">
+</p>
+
+**[Watch the one-minute demo](portfolio/media/harbor-demo.mp4)** (no sound). The pictures, clips and titles are generated, and the iPhone app is shown in a phone-sized browser view.
+
 ## What it does
 
 - **Photos and videos:** finds and dates everything in one folder, and shows it by year and month.
@@ -17,6 +29,32 @@ Deleted photos go to the Windows Recycle Bin.
 
 ## How it fits together
 
+```mermaid
+flowchart LR
+  phone[iPhone<br>Harbor app in Expo Go]
+  subgraph pc[Windows PC]
+    window[harbor.exe<br>window]
+    server[server.exe<br>does the work]
+    metro[Expo<br>sends the app's code]
+    photos[(Photos folder)]
+    movies[(Movies and TV folder)]
+    data[(Database, thumbnails,<br>light copies)]
+    tools[FFmpeg and ExifTool]
+  end
+  takeout[Google Takeout ZIPs]
+  backup[(Second drive)]
+  phone <-->|home Wi-Fi or Tailscale| server
+  metro -->|home Wi-Fi or Tailscale| phone
+  window -->|starts, asks| server
+  window -->|starts| metro
+  server <--> photos
+  movies --> server
+  server <--> data
+  server --> tools
+  takeout -->|import| photos
+  photos -->|copies, never deletes| backup
+```
+
 `harbor.exe` is the window (Go, Wails and React). It starts `server\server.exe` (Go), which does the work and answers on port 4242. The iPhone uses the same server over home Wi-Fi, or through [Tailscale](https://tailscale.com) when away. Every request from another device needs the access token from Settings.
 
 The API is described in [API.md](API.md).
@@ -28,6 +66,16 @@ Everything Harbor stores itself (database, settings, thumbnails and `server.log`
 Install Tailscale on the PC and the iPhone, with the same account. It connects the two directly and encrypts everything, so the router needs no changes and nothing is open to the internet. Harbor finds the PC's Tailscale address itself.
 
 The PC must be on, awake and running Harbor. New photos are still uploaded only on home Wi-Fi.
+
+## Decisions that shaped it
+
+- **Dropping GPTH:** the first Takeout import used Google Photos Takeout Helper. In a test, the version I shipped lost most dates and dropped photos that were only in albums. Harbor now reads Google's export itself and compares photos by content, not by name.
+- **HEIC tiles:** thumbnails of iPhone photos showed one enlarged corner, because HEIC stores a photo as a grid of tiles and FFmpeg picked the first. Harbor asks for the assembled picture instead.
+- **Tailscale as an app, not built in:** the built-in version reached the server, but not Expo, which the phone loads the app from. The Tailscale app covers both, and `server.exe` went from 26.1 to 9.4 MB.
+- **Light copies of videos:** most of my videos needed more than 10 Mbit/s and had their index at the end of the file, so they started slowly on the phone. Harbor makes a copy of about 3 Mbit/s with the index in front. One 78 MB video became 14 MB.
+- **Converting movies only as needed:** iPhones play neither MKV nor AVI. Harbor looks inside each file when it is opened, repackages it without losing quality if it can, and converts the rest while it plays.
+
+The full case study is a web page in [`portfolio`](portfolio). GitHub shows its code, so download the folder and open `index.html`.
 
 ## Build and run
 
