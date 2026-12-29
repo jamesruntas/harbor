@@ -49,8 +49,8 @@ func (a *App) startExpo(dir string) error {
 
 	cmd := exec.Command(node, cli, "start", "--port", expoPort)
 	cmd.Dir = dir
-	// The address in the QR code. Expo would pick a VPN's address if one is connected.
-	cmd.Env = append(os.Environ(), "REACT_NATIVE_PACKAGER_HOSTNAME="+a.lanHost())
+	// Expo must not get a fixed address: it then sends the phone to the one it came by,
+	// at home or through Tailscale.
 	if config, err := os.UserConfigDir(); err == nil {
 		if f, err := os.Create(filepath.Join(config, "Harbor", "iphone-app.log")); err == nil {
 			defer f.Close() // Expo has its own handle to it
@@ -73,16 +73,22 @@ func (a *App) startExpo(dir string) error {
 	return nil
 }
 
-// lanHost returns this PC's address on the home network.
-func (a *App) lanHost() string {
+// phoneAppURLs returns what opens the app in Expo Go: at home, and from anywhere
+// through Tailscale. The second is empty if this PC is not connected to Tailscale.
+func (a *App) phoneAppURLs() (home, away string) {
 	var pairing struct {
-		LanURL string `json:"lan_url"`
+		LanURL       string `json:"lan_url"`
+		TailscaleURL string `json:"tailscale_url"`
 	}
 	json.Unmarshal([]byte(a.GetPairing()), &pairing)
-	if u, err := url.Parse(pairing.LanURL); err == nil && u.Hostname() != "" {
-		return u.Hostname()
+	expo := func(address string) string {
+		u, err := url.Parse(address)
+		if err != nil || u.Hostname() == "" {
+			return ""
+		}
+		return "exp://" + u.Hostname() + ":" + expoPort
 	}
-	return "localhost"
+	return expo(pairing.LanURL), expo(pairing.TailscaleURL)
 }
 
 func expoRunning() bool {
@@ -103,16 +109,18 @@ func (a *App) setPhoneApp(problem string) {
 }
 
 // GetPhoneApp tells whether the iPhone app can be opened, as a JSON string:
-// {"on","running","url","error"}. "on" is false if it is not set up on this PC.
+// {"on","running","url","remote_url","error"}. "on" is false if it is not set up on this PC.
 func (a *App) GetPhoneApp() string {
 	a.mu.Lock()
 	on, problem := a.phoneAppOn, a.phoneAppErr
 	a.mu.Unlock()
+	home, away := a.phoneAppURLs()
 	out, _ := json.Marshal(map[string]any{
-		"on":      on,
-		"running": on && problem == "" && expoRunning(),
-		"url":     "exp://" + a.lanHost() + ":" + expoPort,
-		"error":   problem,
+		"on":         on,
+		"running":    on && problem == "" && expoRunning(),
+		"url":        home,
+		"remote_url": away,
+		"error":      problem,
 	})
 	return string(out)
 }

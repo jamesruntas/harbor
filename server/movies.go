@@ -290,10 +290,6 @@ func (l *movieLibrary) catalog() ([]*catalogTitle, error) {
 }
 
 func registerMovieHandlers(mux *http.ServeMux, cfg *settingsStore, db *sql.DB, l *movieLibrary) {
-	writeJSON := func(w http.ResponseWriter, v any) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(v)
-	}
 	idOf := func(w http.ResponseWriter, r *http.Request) (int64, bool) {
 		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 		if err != nil {
@@ -453,4 +449,9 @@ func registerMovieHandlers(mux *http.ServeMux, cfg *settingsStore, db *sql.DB, l
 		db.QueryRow(`SELECT path FROM movies WHERE id = ? AND broken = 0`, id).Scan(&path)
 		l.stills.serve(w, r, id, path)
 	})
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(v)
 }

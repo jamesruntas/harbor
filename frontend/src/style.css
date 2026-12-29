@@ -1,6 +1,7 @@
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
 :root {
+  color-scheme: dark;
   --bg:        #222222;
   --bg-raised: #2c2c2c;
   --bg-card:   #2c2c2c;
@@ -12,7 +13,7 @@
   --accent-hover: #23967f;
 }
 
-html, body, #app {
+html, body, #root {
   height: 100%;
   background: var(--bg);
   color: var(--text);
@@ -183,6 +184,83 @@ html, body, #app {
   margin-left: 6px;
 }
 
+.sidebar-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 14px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+.sidebar-heading button {
+  background: none;
+  border: none;
+  border-radius: 4px;
+  color: var(--text-muted);
+  font-size: 18px;
+  line-height: 1;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+.sidebar-heading button:hover { color: var(--text); background: var(--border); }
+.sidebar-album { padding-left: 14px; }
+.sidebar-album-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar .name-input { padding: 4px 14px; }
+
+/* ── Albums ── */
+.name-input input {
+  width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 13px;
+  padding: 6px 9px;
+  outline: none;
+}
+.name-input input:focus { border-color: var(--accent); }
+.name-error { font-size: 12px; color: #e07070; }
+
+.album-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; min-height: 32px; }
+.album-bar h2 { font-size: 18px; font-weight: 600; margin-right: auto; }
+.album-question { font-size: 13px; color: var(--text-muted); }
+
+.lb-actions { position: relative; display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.lb-action {
+  height: 34px;
+  min-width: 42px;
+  background: rgba(255, 255, 255, 0.08);
+  border: none;
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 19px;
+  line-height: 1;
+  cursor: pointer;
+}
+.lb-action.text { font-size: 13px; padding: 0 14px; }
+.lb-action.on { color: #ff5a6e; }
+.lb-action:hover { background: rgba(255, 255, 255, 0.18); }
+.lb-albums {
+  position: absolute;
+  bottom: 42px;
+  left: 0;
+  width: 240px;
+  max-height: 300px;
+  overflow-y: auto;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+  color-scheme: dark;
+}
+.lb-albums label { display: flex; align-items: center; gap: 9px; padding: 6px; border-radius: 5px; font-size: 13px; cursor: pointer; }
+.lb-albums label:hover { background: var(--border); }
+.lb-albums label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lb-new { width: 100%; padding: 7px 6px; background: none; border: none; color: var(--text-muted); font-size: 13px; text-align: left; cursor: pointer; }
+.lb-new:hover { color: var(--text); }
+
 /* ── Main ── */
 .main {
   flex: 1;
@@ -231,15 +309,36 @@ html, body, #app {
 
 .play-icon {
   position: absolute;
-  bottom: 6px;
-  right: 8px;
-  font-size: 11px;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 44px;
+  height: 44px;
+  padding-left: 3px; /* a triangle looks centered a little to the right */
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 19px;
   color: #fff;
-  background: rgba(0, 0, 0, 0.55);
+  background: rgba(0, 0, 0, 0.5);
+  border: 1px solid rgba(255, 255, 255, 0.45);
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+.video-length, .card-heart {
+  position: absolute;
+  bottom: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.6);
   border-radius: 4px;
   padding: 2px 5px;
   pointer-events: none;
 }
+.video-length { right: 6px; font-variant-numeric: tabular-nums; }
+.card-heart { left: 6px; }
 
 .card-info {
   padding: 10px;
@@ -291,7 +390,7 @@ html, body, #app {
 
 .lb-media {
   max-width: 100%;
-  max-height: calc(90vh - 60px);
+  max-height: calc(90vh - 104px);
   object-fit: contain;
   border-radius: 4px;
   display: block;
@@ -464,6 +563,7 @@ html, body, #app {
   color: var(--text-muted);
 }
 .pairing-text p + p { margin-top: 8px; }
+.code-choice { display: flex; gap: 6px; margin-bottom: 10px; }
 
 .setting-error {
   font-size: 12px;
@@ -640,22 +740,6 @@ html, body, #app {
   height: 100%;
   object-fit: cover;
 }
-.movie-thumb .play-icon {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 24px;
-  color: rgba(255,255,255,0.8);
-  background: rgba(0,0,0,0.35);
-  border-radius: 0;
-  padding: 0;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 0.15s;
-}
-.movie-card:hover .play-icon { opacity: 1; }
 
 .movie-info { padding: 10px; }
 

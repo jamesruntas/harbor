@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { QRCodeSVG } from 'qrcode.react'
 import {
-  GetMedia, GetMonths, GetSettings, SaveSettings,
+  CallServer, GetMonths, GetSettings, SaveSettings,
   IndexFolder, GetIndexStatus, PickFolder,
   GetMovies, IndexMovies, GetMoviesStatus,
   StartTakeout, GetTakeoutStatus, ConfirmTakeout, CancelTakeout,
@@ -51,16 +51,149 @@ function isAnimated(filename) {
   return /\.(gif|webp)$/i.test(filename)
 }
 
+// 0:07, 12:34 or 1:02:03
+function formatLength(seconds) {
+  const s = Math.max(1, Math.round(seconds)) // as on the iPhone
+  const minutes = Math.floor(s / 60)
+  const two = n => String(n).padStart(2, '0')
+  return minutes < 60 ? `${minutes}:${two(s % 60)}` : `${Math.floor(minutes / 60)}:${two(minutes % 60)}:${two(s % 60)}`
+}
+
+// One request to the server. Throws what went wrong as an Error.
+async function call(method, path, body) {
+  const answer = JSON.parse(await CallServer(method, path, body ? JSON.stringify(body) : ''))
+  if (answer?.error) throw new Error(answer.error)
+  return answer
+}
+
 const PAGE_SIZE = 100 // fixed by the server
+
+// What the library shows: everything, a year or month, the favorites, or one album.
+const EVERYTHING = { year: 0, month: 0, favorite: false, album: 0 }
+
+const mediaPage = ({ year, month, favorite, album }, offset) =>
+  call('GET', `/api/media?year=${year}&month=${month}&offset=${offset}${favorite ? '&favorite=1' : ''}${album ? `&album=${album}` : ''}`)
 
 // Thumbnails are cached forever by URL. Bump the version when the server changes
 // how they are made (v2: whole HEIC picture instead of one tile).
 const thumbnailUrl = id => `http://127.0.0.1:4242/api/thumbnail/${id}?v=2`
 const previewUrl   = id => `http://127.0.0.1:4242/api/preview/${id}`
 
+// ── Albums ────────────────────────────────────────────────────────────────────
+
+// A text field for an album's name. Enter saves, Escape cancels.
+function NameInput({ initial = '', onSave, onCancel }) {
+  const [name, setName] = useState(initial)
+  const [error, setError] = useState(null)
+
+  async function onKeyDown(e) {
+    e.stopPropagation() // the viewer listens to keys too
+    if (e.key === 'Escape') onCancel()
+    if (e.key !== 'Enter' || !name.trim()) return
+    try { await onSave(name.trim()) } catch (err) { setError(err.message) }
+  }
+
+  return (
+    <div className="name-input">
+      <input autoFocus value={name} maxLength={100} placeholder="Album name" aria-label="Album name"
+        onChange={e => { setName(e.target.value); setError(null) }} onKeyDown={onKeyDown} />
+      {error && <p className="name-error">{error}</p>}
+    </div>
+  )
+}
+
+// The name of the open album, with what can be done to it.
+function AlbumBar({ album, onChanged, onDeleted }) {
+  const [mode, setMode] = useState(null) // 'rename' or 'delete'
+  const [error, setError] = useState(null)
+
+  async function rename(name) {
+    await call('POST', `/api/albums/${album.id}`, { name })
+    setMode(null)
+    onChanged()
+  }
+  async function remove() {
+    try {
+      await call('DELETE', `/api/albums/${album.id}`)
+      onDeleted()
+    } catch (e) { setError(e.message) }
+  }
+
+  if (mode === 'rename') {
+    return <div className="album-bar"><NameInput initial={album.name} onSave={rename} onCancel={() => setMode(null)} /></div>
+  }
+  return (
+    <div className="album-bar">
+      <h2>{album.name}</h2>
+      {mode === 'delete' ? (
+        <>
+          <span className="album-question">Delete this album? Its photos stay in Harbor.</span>
+          <button className="index-btn" onClick={remove}>Delete Album</button>
+          <button className="index-btn secondary" onClick={() => setMode(null)}>Cancel</button>
+        </>
+      ) : (
+        <>
+          <button className="index-btn secondary" onClick={() => setMode('rename')}>Rename</button>
+          <button className="index-btn secondary" onClick={() => setMode('delete')}>Delete</button>
+        </>
+      )}
+      {error && <span className="name-error">{error}</span>}
+    </div>
+  )
+}
+
+// In the viewer: a heart, and a list of albums to put the photo in or take it out of.
+function ViewerActions({ item, albums, onFavorite, onAlbumsChanged }) {
+  const [open, setOpen] = useState(false)
+  const [naming, setNaming] = useState(false)
+  const [error, setError] = useState(null)
+
+  async function run(work) {
+    setError(null)
+    try { await work() } catch (e) { setError(e.message) }
+  }
+  const toggleAlbum = (album, isIn) => run(async () => {
+    await call('POST', `/api/albums/${album.id}`, { [isIn ? 'remove' : 'add']: [item.id] })
+    await onAlbumsChanged()
+  })
+  async function create(name) {
+    await call('POST', '/api/albums', { name, items: [item.id] })
+    setNaming(false)
+    await onAlbumsChanged()
+  }
+
+  return (
+    <div className="lb-actions">
+      <button className={`lb-action ${item.favorite ? 'on' : ''}`} aria-pressed={!!item.favorite}
+        title={item.favorite ? 'Remove from Favorites' : 'Add to Favorites'}
+        onClick={() => run(() => onFavorite(item, !item.favorite))}>
+        {item.favorite ? '♥' : '♡'}
+      </button>
+      <button className="lb-action text" aria-expanded={open} onClick={() => setOpen(o => !o)}>Albums</button>
+      {error && <span className="name-error">{error}</span>}
+      {open && (
+        <div className="lb-albums">
+          {albums.map(album => {
+            const isIn = album.items.includes(item.id)
+            return (
+              <label key={album.id}>
+                <input type="checkbox" checked={isIn} onChange={() => toggleAlbum(album, isIn)} />
+                <span>{album.name}</span>
+              </label>
+            )
+          })}
+          {naming
+            ? <NameInput onSave={create} onCancel={() => setNaming(false)} />
+            : <button className="lb-new" onClick={() => setNaming(true)}>+ New Album</button>}
+        </div>
+      )}
+    </div>
+  )
+}
+
 // ── Lightbox ──────────────────────────────────────────────────────────────────
 
-function Lightbox({ item, items, streamUrl, onClose, onPrev, onNext }) {
+function Lightbox({ item, items, streamUrl, onClose, onPrev, onNext, actions }) {
   const [failedId, setFailedId] = useState(null) // video this PC cannot play
 
   useEffect(() => {
@@ -100,6 +233,7 @@ function Lightbox({ item, items, streamUrl, onClose, onPrev, onNext }) {
           {item.model && <span className="lb-camera">{item.model}</span>}
           {item.size && <span className="lb-date">{formatSize(item.size)}</span>}
         </div>
+        {actions}
       </div>
     </div>
   )
@@ -108,16 +242,16 @@ function Lightbox({ item, items, streamUrl, onClose, onPrev, onNext }) {
 // ── iPhone pairing code ───────────────────────────────────────────────────────
 
 function PairingCode() {
-  const [pairing, setPairing] = useState(null) // { code, lanUrl } or { error }
+  const [pairing, setPairing] = useState(null) // { code, lanUrl, remote } or { error }
 
   useEffect(() => {
     GetPairing().then(raw => {
-      const { lan_url, token, error } = JSON.parse(raw)
+      const { lan_url, tailscale_url, token, error } = JSON.parse(raw)
       if (error) throw new Error(error)
       if (!token || !lan_url || lan_url.includes('localhost')) {
         setPairing({ error: 'Connect this PC to your home network, then reopen Settings to get a pairing code.' })
       } else {
-        setPairing({ code: raw, lanUrl: lan_url })
+        setPairing({ code: raw, lanUrl: lan_url, remote: tailscale_url })
       }
     }).catch(() => setPairing({ error: 'Could not get a pairing code. Restart Harbor and try again.' }))
   }, [])
@@ -130,6 +264,9 @@ function PairingCode() {
       <div className="pairing-text">
         <p>In the Harbor app on your iPhone, choose <strong>Scan QR</strong> and point the camera here.</p>
         <p>Both devices need to be on the same Wi-Fi. This PC is at <strong>{pairing.lanUrl}</strong>.</p>
+        {pairing.remote
+          ? <p>Away from home, the app uses Tailscale at <strong>{pairing.remote}</strong>.</p>
+          : <p>To use Harbor away from home, connect this PC to Tailscale, then reopen Settings.</p>}
         <p>The code contains your access token, so don't share a picture of it.</p>
       </div>
     </div>
@@ -142,7 +279,8 @@ function PairingCode() {
 
 // Shown only on a PC that runs the app's code itself, for Expo Go.
 function PhoneAppCode() {
-  const [app, setApp] = useState(null) // { on, running, url, error }
+  const [app, setApp] = useState(null) // { on, running, url, remote_url, error }
+  const [remote, setRemote] = useState(true)
 
   useEffect(() => {
     let timer
@@ -160,6 +298,7 @@ function PhoneAppCode() {
   }, [])
 
   if (!app?.on) return null
+  const anywhere = remote && !!app.remote_url
   return (
     <>
       <label className="setting-label" style={{ marginTop: 16 }}>Open iPhone App</label>
@@ -167,9 +306,18 @@ function PhoneAppCode() {
         : !app.running ? <p className="setting-hint">Starting…</p>
         : (
           <div className="pairing">
-            <QRCodeSVG value={app.url} size={168} level="M" marginSize={4} title="Code that opens the iPhone app" />
+            <QRCodeSVG value={anywhere ? app.remote_url : app.url} size={168} level="M" marginSize={4} title="Code that opens the iPhone app" />
             <div className="pairing-text">
+              {app.remote_url && (
+                <div className="code-choice">
+                  <button className={`drive-chip ${anywhere ? 'active' : ''}`} aria-pressed={anywhere} onClick={() => setRemote(true)}>Anywhere</button>
+                  <button className={`drive-chip ${anywhere ? '' : 'active'}`} aria-pressed={!anywhere} onClick={() => setRemote(false)}>Home Wi-Fi only</button>
+                </div>
+              )}
               <p>Point your iPhone's <strong>Camera</strong> here to open Harbor in Expo Go.</p>
+              {anywhere
+                ? <p>This works at home and away, while <strong>Tailscale</strong> is connected on the iPhone.</p>
+                : <p>This works on your home Wi-Fi, without Tailscale.</p>}
               <p>After the first time it is also in Expo Go's list of recent apps.</p>
             </div>
           </div>
@@ -306,7 +454,7 @@ function SettingsModal({ settings, onSave, onClose }) {
 
 // ── Sidebar ────────────────────────────────────────────────────────────────────
 
-function Sidebar({ months, filter, onFilter }) {
+function Sidebar({ months, albums, filter, onFilter, onCreateAlbum }) {
   const years = []
   const byYear = {}
   for (const b of months) {
@@ -317,16 +465,43 @@ function Sidebar({ months, filter, onFilter }) {
   const [collapsed, setCollapsed] = useState({})
   const toggle = year => setCollapsed(c => ({ ...c, [year]: !c[year] }))
   const totalCount = months.reduce((s, b) => s + b.count, 0)
+  const [naming, setNaming] = useState(false)
+  const everything = !filter.year && !filter.favorite && !filter.album
 
   return (
     <nav className="sidebar">
       <button
-        className={`sidebar-all ${!filter.year ? 'active' : ''}`}
-        onClick={() => onFilter({ year: 0, month: 0 })}
+        className={`sidebar-all ${everything ? 'active' : ''}`}
+        onClick={() => onFilter(EVERYTHING)}
       >
         All Photos
         <span className="sidebar-count">{totalCount}</span>
       </button>
+      <button
+        className={`sidebar-all ${filter.favorite ? 'active' : ''}`}
+        onClick={() => onFilter({ ...EVERYTHING, favorite: true })}
+      >
+        Favorites
+        <span className="sidebar-count">♥</span>
+      </button>
+      <div className="sidebar-divider" />
+      <div className="sidebar-heading">
+        Albums
+        <button title="New Album" aria-label="New Album" onClick={() => setNaming(true)}>+</button>
+      </div>
+      {naming && (
+        <NameInput onSave={async name => { await onCreateAlbum(name); setNaming(false) }} onCancel={() => setNaming(false)} />
+      )}
+      {albums.map(album => (
+        <button
+          key={album.id}
+          className={`sidebar-month sidebar-album ${filter.album === album.id ? 'active' : ''}`}
+          onClick={() => onFilter({ ...EVERYTHING, album: album.id })}
+        >
+          <span className="sidebar-album-name" title={album.name}>{album.name}</span>
+          <span className="sidebar-count">{album.items.length}</span>
+        </button>
+      ))}
       <div className="sidebar-divider" />
       {years.map(year => {
         const isOpen = !collapsed[year]
@@ -335,7 +510,7 @@ function Sidebar({ months, filter, onFilter }) {
           <div key={year} className="sidebar-year-group">
             <button
               className={`sidebar-year ${yearActive ? 'active' : ''}`}
-              onClick={() => { toggle(year); onFilter({ year, month: 0 }) }}
+              onClick={() => { toggle(year); onFilter({ ...EVERYTHING, year }) }}
             >
               <span className="sidebar-chevron">{isOpen ? '▾' : '▸'}</span>
               {year}
@@ -346,7 +521,7 @@ function Sidebar({ months, filter, onFilter }) {
                 <button
                   key={b.month}
                   className={`sidebar-month ${monthActive ? 'active' : ''}`}
-                  onClick={() => onFilter({ year, month: b.month })}
+                  onClick={() => onFilter({ ...EVERYTHING, year, month: b.month })}
                 >
                   {MONTH_NAMES[b.month]}
                   <span className="sidebar-count">{b.count}</span>
@@ -387,7 +562,7 @@ function TakeoutReport({ status }) {
       )}
       <ul className="takeout-notes">
         {(status.album_count > 0 || status.fav_count > 0) && (
-          <li>Albums kept: {status.album_count}. Favourites kept: {status.fav_count}. Harbor can't show these yet.</li>
+          <li>Albums kept: {status.album_count}. Favourites kept: {status.fav_count}.</li>
         )}
         {status.detail_count > 0 && (
           <li>Files you already have that also get album, favourite or location details: {status.detail_count}</li>
@@ -741,7 +916,8 @@ export default function App() {
   const [error, setError]           = useState(null)
   const [selected, setSelected]     = useState(null)
   const [months, setMonths]         = useState([])
-  const [filter, setFilter]         = useState({ year: 0, month: 0 })
+  const [filter, setFilter]         = useState(EVERYTHING)
+  const [albums, setAlbums]         = useState([])
   const [settings, setSettings]     = useState(null)
   const [showSettings, setShowSettings] = useState(false)
   const [showTakeout, setShowTakeout]   = useState(false)
@@ -764,12 +940,11 @@ export default function App() {
   // Loads the current filter from the top, fetching at least `count` items.
   async function loadMedia(count = PAGE_SIZE, retries = 8) {
     const request = ++requestRef.current
-    const { year, month } = filterRef.current
     try {
       let next = []
       let page
       do {
-        page = JSON.parse(await GetMedia(year, month, next.length))
+        page = await mediaPage(filterRef.current, next.length)
         if (request !== requestRef.current) return
         next = [...next, ...page.items]
       } while (page.items.length > 0 && next.length < Math.min(count, page.total))
@@ -785,17 +960,35 @@ export default function App() {
     }
   }
 
-  // Reloads in place: same month, same number of pages.
+  // Reloads in place: same filter, same number of pages.
   function refreshLibrary() {
     loadMedia(Math.max(PAGE_SIZE, loadedRef.current))
     loadMonths()
+    loadAlbums()
+  }
+
+  async function loadAlbums() {
+    try { setAlbums((await call('GET', '/api/albums')).albums) } catch {}
+  }
+
+  async function createAlbum(name) {
+    const { id } = await call('POST', '/api/albums', { name })
+    await loadAlbums()
+    handleFilter({ ...EVERYTHING, album: id })
+  }
+
+  async function setFavorite(item, favorite) {
+    await call('POST', '/api/media/favorite', { ids: [item.id], favorite })
+    const mark = i => (i?.id === item.id ? { ...i, favorite } : i)
+    setItems(list => list.map(mark))
+    setSelected(mark)
   }
 
   async function loadMore() {
     const request = ++requestRef.current
     setLoadingMore(true)
     try {
-      const page = JSON.parse(await GetMedia(filter.year, filter.month, items.length))
+      const page = await mediaPage(filter, items.length)
       if (request === requestRef.current) showItems([...items, ...page.items], page.total)
     } finally {
       setLoadingMore(false)
@@ -820,7 +1013,7 @@ export default function App() {
     try { setBackupStatus(JSON.parse(await GetBackupStatus())) } catch {}
   }
 
-  useEffect(() => { loadMedia(); loadMonths(); loadSettings(); loadBackupStatus() }, [])
+  useEffect(() => { loadMedia(); loadMonths(); loadAlbums(); loadSettings(); loadBackupStatus() }, [])
 
   useEffect(() => {
     const es = new EventSource('http://127.0.0.1:4242/api/events')
@@ -878,6 +1071,7 @@ export default function App() {
     // SSE backup-done will call loadBackupStatus and set backing=false
   }
 
+  const openAlbum = albums.find(a => a.id === filter.album)
   const mediaFolder = settings?.media_folder || 'Photos'
   const folderLabel = mediaFolder.split(/[\\/]/).pop() || mediaFolder
   const mediaStreamUrl = id => `http://127.0.0.1:4242/api/stream/${id}`
@@ -939,15 +1133,23 @@ export default function App() {
 
       <div className="body">
         {tab === 'media' && months.length > 0 && (
-          <Sidebar months={months} filter={filter} onFilter={handleFilter} />
+          <Sidebar months={months} albums={albums} filter={filter} onFilter={handleFilter} onCreateAlbum={createAlbum} />
         )}
 
         {tab === 'media' && (
           <main className="main">
+            {openAlbum && (
+              <AlbumBar key={openAlbum.id} album={openAlbum} onChanged={loadAlbums}
+                onDeleted={() => { loadAlbums(); handleFilter(EVERYTHING) }} />
+            )}
             {loading && <p className="status">Loading…</p>}
             {error && <p className="status error">{error}</p>}
             {!loading && !error && items.length === 0 && (
-              <p className="status">No photos found. Click Index to scan your library.</p>
+              <p className="status">
+                {filter.favorite ? 'No favorites yet. Open a photo and click the heart.'
+                  : filter.album ? 'This album is empty. Open a photo and click Albums to add it.'
+                  : 'No photos found. Click Index to scan your library.'}
+              </p>
             )}
             {!loading && !error && items.length > 0 && (
               <>
@@ -961,6 +1163,8 @@ export default function App() {
                           onError={e => { e.currentTarget.style.display = 'none' }}
                         />
                         {isVideo(item.filename) && <span className="play-icon">▶</span>}
+                        {item.duration > 0 && <span className="video-length">{formatLength(item.duration)}</span>}
+                        {item.favorite && <span className="card-heart" title="Favorite">♥</span>}
                       </div>
                       <div className="card-info">
                         <p className="card-name" title={item.filename}>{item.filename}</p>
@@ -998,6 +1202,7 @@ export default function App() {
           onClose={() => setSelected(null)}
           onPrev={handlePrev}
           onNext={handleNext}
+          actions={<ViewerActions key={selected.id} item={selected} albums={albums} onFavorite={setFavorite} onAlbumsChanged={loadAlbums} />}
         />
       )}
 

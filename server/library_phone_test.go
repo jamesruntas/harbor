@@ -30,6 +30,9 @@ func TestTimelineOrderAndVersion(t *testing.T) {
 	junk := addMedia(t, db, "b.mp4", "156347:05:04 12:42:12")
 	newer := addMedia(t, db, "c.GIF", "2024:01:02 03:04:05.123")
 	none := addMedia(t, db, "d.mov", "")
+	db.Exec(`UPDATE media SET favorite = 1 WHERE id = ?`, older)
+	db.Exec(`UPDATE media SET duration = 0.2 WHERE id = ?`, junk)
+	db.Exec(`UPDATE media SET duration = 95.6 WHERE id = ?`, none)
 	future := addMedia(t, db, "e.mp4", "2136:01:01 23:59:59")
 
 	version, items, err := timeline(db)
@@ -37,11 +40,11 @@ func TestTimelineOrderAndVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []timelineItem{
-		{newer, "2024:01:02 03:04:05", kindGIF},
-		{older, "2020:01:02 03:04:05", kindPhoto},
-		{future, "", kindVideo},
-		{junk, "", kindVideo},
-		{none, "", kindVideo},
+		{newer, "2024:01:02 03:04:05", kindGIF, 0, 0},
+		{older, "2020:01:02 03:04:05", kindPhoto, 0, 1},
+		{future, "", kindVideo, 0, 0},
+		{junk, "", kindVideo, 1, 0},
+		{none, "", kindVideo, 96, 0},
 	}
 	if len(items) != len(want) {
 		t.Fatalf("got %v", items)
@@ -54,8 +57,13 @@ func TestTimelineOrderAndVersion(t *testing.T) {
 	if again, _, _ := timeline(db); again != version {
 		t.Error("version changed without a change")
 	}
+	db.Exec(`UPDATE media SET favorite = 1 WHERE id = ?`, newer)
+	marked, _, _ := timeline(db)
+	if marked == version {
+		t.Error("version did not change with a new favorite")
+	}
 	db.Exec(`DELETE FROM media WHERE id = ?`, older)
-	if after, _, _ := timeline(db); after == version {
+	if after, _, _ := timeline(db); after == marked {
 		t.Error("version did not change after a deletion")
 	}
 }

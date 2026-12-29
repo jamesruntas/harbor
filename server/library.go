@@ -8,6 +8,7 @@ import (
 	"hash/fnv"
 	"io/fs"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -33,14 +34,15 @@ func mediaKind(filename string) int {
 	return kindVideo
 }
 
-// timelineItem is [id, "2024:03:15 14:22:01", kind]. Arrays rather than objects: the
-// whole library goes out in one response.
-type timelineItem [3]any
+// timelineItem is [id, "2024:03:15 14:22:01", kind, seconds, favorite]. Seconds is 0 for
+// photos, favorite is 0 or 1. Arrays rather than objects: the whole library goes out in
+// one response.
+type timelineItem [5]any
 
 // timeline lists every photo and video, newest first, with undated ones at the end.
 // The version changes whenever the list does.
 func timeline(db *sql.DB) (string, []timelineItem, error) {
-	rows, err := db.Query(`SELECT id, filename, COALESCE(date_taken, '') FROM media ORDER BY date_taken DESC, id DESC`)
+	rows, err := db.Query(`SELECT id, filename, COALESCE(date_taken, ''), COALESCE(duration, 0), favorite FROM media ORDER BY date_taken DESC, id DESC`)
 	if err != nil {
 		return "", nil, err
 	}
@@ -50,18 +52,24 @@ func timeline(db *sql.DB) (string, []timelineItem, error) {
 	for rows.Next() {
 		var id int64
 		var filename, date string
-		if err := rows.Scan(&id, &filename, &date); err != nil {
+		var duration float64
+		var favorite int
+		if err := rows.Scan(&id, &filename, &date, &duration, &favorite); err != nil {
 			return "", nil, err
 		}
 		kind := mediaKind(filename)
+		seconds := 0
+		if duration > 0 {
+			seconds = max(1, int(math.Round(duration)))
+		}
 		if plausibleDate(date) {
 			date = date[:19]
-			dated = append(dated, timelineItem{id, date, kind})
+			dated = append(dated, timelineItem{id, date, kind, seconds, favorite})
 		} else {
 			date = ""
-			undated = append(undated, timelineItem{id, date, kind})
+			undated = append(undated, timelineItem{id, date, kind, seconds, favorite})
 		}
-		fmt.Fprintln(hash, id, date, kind)
+		fmt.Fprintln(hash, id, date, kind, seconds, favorite)
 	}
 	if err := rows.Err(); err != nil {
 		return "", nil, err
@@ -82,6 +90,7 @@ func plausibleDate(date string) bool {
 type mediaRemover struct {
 	db     *sql.DB
 	thumbs []*Thumbnailer          // cached images to delete along with an item
+	light  *lightVideos            // copies to delete along with a video; may be nil
 	trash  func(path string) error // moves a file to the Recycle Bin
 }
 
@@ -120,6 +129,9 @@ func (m *mediaRemover) remove(id int64) error {
 	}
 	for _, t := range m.thumbs {
 		os.Remove(t.thumbPath(id))
+	}
+	if m.light != nil {
+		m.light.remove(id)
 	}
 	log.Printf("deleted: %s", path)
 	return nil

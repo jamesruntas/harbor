@@ -28,6 +28,8 @@ func initDB(path string) *sql.DB {
 	)`)
 	// Added later; fails harmlessly when the column is there already.
 	db.Exec(`ALTER TABLE media ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0`)
+	// The length of a video in seconds. None means it has not been looked at yet.
+	db.Exec(`ALTER TABLE media ADD COLUMN duration REAL`)
 	db.Exec(`CREATE TABLE IF NOT EXISTS albums (
 		id   INTEGER PRIMARY KEY AUTOINCREMENT,
 		name TEXT UNIQUE

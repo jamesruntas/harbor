@@ -1,7 +1,7 @@
 # Harbor Server API
 
 Base URL (LAN): `http://<pc-ip>:4242`
-Base URL (remote): `http://harbor` *(via Tailscale — server tsnet node)*
+Base URL (remote): `http://<pc-tailscale-ip>:4242` *(through the PC's Tailscale app)*
 
 All non-loopback requests require:
 ```
@@ -34,6 +34,8 @@ Paginated media list, newest first.
 |---|---|---|---|
 | `year` | int | `0` | Filter by year. `0` = no filter |
 | `month` | int | `0` | Filter by month (1–12). `0` = no filter |
+| `favorite` | int | `0` | `1` = only favorites |
+| `album` | int | `0` | Only the items in this album. `0` = no filter |
 | `offset` | int | `0` | Pagination offset |
 
 Page size is fixed at 100.
@@ -57,7 +59,8 @@ Page size is fixed at 100.
 ```
 
 `latitude` and `longitude` are omitted when 0. `make`, `model` are omitted when empty.
-`date_taken` format: `"YYYY:MM:DD HH:MM:SS"` (ExifTool convention).
+Videos also have `duration` in seconds, and favorites have `"favorite": true`. Both are omitted otherwise.
+`date_taken` format: `"YYYY:MM:DD HH:MM:SS"` (ExifTool convention), in the local time where it was taken.
 
 ---
 
@@ -85,11 +88,11 @@ Every photo and video in one compact list, newest first, for a grid that scrolls
 ```json
 {
   "version": "7f38d802ea61387",
-  "items": [[28050, "2026:12:28 18:20:46", 0]]
+  "items": [[28050, "2026:12:28 18:20:46", 1, 39, 0]]
 }
 ```
 
-Each item is `[id, date_taken, kind]`, where kind is `0` for a photo, `1` for a video and `2` for a GIF. If nothing changed since `have`, the answer is `{"version": "...", "unchanged": true}`.
+Each item is `[id, date_taken, kind, seconds, favorite]`. Kind is `0` for a photo, `1` for a video and `2` for a GIF. Seconds is the length of a video, or `0` if unknown or not a video. Favorite is `0` or `1`. If nothing changed since `have`, the answer is `{"version": "...", "unchanged": true}`.
 
 ---
 
@@ -108,6 +111,50 @@ Moves files to the Windows Recycle Bin and removes them from the library.
 **Response:** `{"deleted": [28050], "failed": [{"id": 28049, "error": "..."}]}`
 
 `503` while a Google Takeout import is running.
+
+---
+
+### `POST /api/media/favorite`
+
+Marks items as favorites, or takes the mark away.
+
+**Body:** `{"ids": [28050, 28049], "favorite": true}`
+
+---
+
+### `GET /api/albums`
+
+Every album by name, with the ids of its items, newest first.
+
+**Response:** `{"albums": [{"id": 1, "name": "Summer", "items": [28050, 28049]}]}`
+
+---
+
+### `POST /api/albums`
+
+Makes an album. `items` is optional.
+
+**Body:** `{"name": "Summer", "items": [28050]}`
+
+**Response:** `{"id": 1}`
+
+`400` for an empty name or one over 100 characters, `409` if the name is taken.
+
+---
+
+### `POST /api/albums/{id}`
+
+Changes an album. Every field is optional.
+
+**Body:** `{"name": "Summer 2026", "add": [28051], "remove": [28049]}`
+
+`404` if the album is gone, otherwise the same errors as above.
+
+---
+
+### `DELETE /api/albums/{id}`
+
+Deletes the album. Its photos stay in the library.
 
 ---
 
@@ -134,6 +181,26 @@ Original file (HEIC, JPG, PNG, MP4, MOV). Supports HTTP range requests — requi
 **Path param:** `id` — media item ID from `/api/media`
 
 Content-Type is inferred from the file extension.
+
+To watch a video on the phone, ask `/api/media/{id}/play` for an address instead: originals are heavy and start slowly.
+
+---
+
+### `POST /api/media/{id}/play`
+
+Returns the address to watch a library video from.
+
+```json
+{"url": "/api/media/42/light"}
+```
+
+This is a copy made for watching: MP4, at most 1080 lines and about 3 Mbit/s, with its index in front. If there is no copy yet, Harbor makes it and answers after 8 seconds at most. When the copy takes longer, or the PC has no suitable graphics card, the address is that of the original (`/api/stream/{id}`). Both need the token. `404` if the video or its file is gone.
+
+---
+
+### `GET /api/media/{id}/light`
+
+The copy itself. Supports HTTP range requests. `404` if there is none.
 
 ---
 
@@ -315,6 +382,7 @@ Server-Sent Events stream. Connect once and keep open.
 | `movies-done` | Background movie index job completed |
 | `backup-done` | Robocopy backup job completed |
 | `deleted` | Photos or videos were deleted |
+| `albums` | Albums or favorites changed |
 
 **Usage (Swift)**
 ```swift
@@ -348,22 +416,22 @@ The iOS app only needs `api_token` from this — retrieved once during QR pairin
 
 ---
 
-## Pairing (Planned — Phase 2)
+## Pairing
 
 ### `GET /api/pairing`
 
-Returns the LAN URL, Tailscale remote URL, and API token — encoded into the pairing QR code shown on the desktop.
+The PC's address on the home network, its Tailscale address and the token. The pairing QR code in Settings holds the same. `tailscale_url` is empty if the PC is not connected to Tailscale.
 
-**Response** *(planned)*
+**Response**
 ```json
 {
   "lan_url": "http://192.168.1.50:4242",
-  "tailscale_url": "http://harbor",
+  "tailscale_url": "http://100.x.y.z:4242",
   "token": "0e21fab4..."
 }
 ```
 
-The iOS app scans the QR once, stores `lan_url`, `tailscale_url`, and `token` in Keychain. It checks LAN first, falls back to Tailscale if unreachable, and re-checks every 30 seconds.
+The iPhone scans the code once and keeps it in the Keychain. It tries the home network first and, if that is not quick, Tailscale too. It checks again every 30 seconds, and asks for the addresses again every 10 minutes in case they changed.
 
 ---
 

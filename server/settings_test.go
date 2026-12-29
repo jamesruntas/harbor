@@ -11,19 +11,19 @@ import (
 
 func TestSavingSettingsKeepsWhatWasNotSent(t *testing.T) {
 	store := &settingsStore{path: filepath.Join(t.TempDir(), "settings.json"), data: Settings{
-		MediaFolder: `D:\Photos`, BackupDest: `E:\Backup`, APIToken: "secret", IPhoneAppDir: `D:\app`, NoTailscale: true,
+		MediaFolder: `D:\Photos`, BackupDest: `E:\Backup`, APIToken: "secret", IPhoneAppDir: `D:\app`,
 	}}
 	mux := http.NewServeMux()
-	registerHandlers(mux, "", store, nil, nil, nil, nil, newMovieLibrary(nil, "", t.TempDir(), newBroker()), newBroker(), &job{status: "idle"}, newBackupJob(t.TempDir()))
+	registerHandlers(mux, "", store, nil, nil, nil, nil, newMovieLibrary(nil, "", t.TempDir(), newBroker()), newLightVideos("", t.TempDir(), nil), newBroker(), &job{status: "idle"}, newBackupJob(t.TempDir()))
 
-	body := `{"media_folder":"D:\\New","api_token":"","iphone_app_dir":"D:\\other","no_tailscale":false}`
+	body := `{"media_folder":"D:\\New","api_token":"","iphone_app_dir":"D:\\other"}`
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, httptest.NewRequest("POST", "/api/settings", strings.NewReader(body)))
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", w.Code, w.Body)
 	}
 
-	want := Settings{MediaFolder: `D:\New`, BackupDest: `E:\Backup`, APIToken: "secret", IPhoneAppDir: `D:\app`, NoTailscale: true}
+	want := Settings{MediaFolder: `D:\New`, BackupDest: `E:\Backup`, APIToken: "secret", IPhoneAppDir: `D:\app`}
 	if got := store.get(); got != want {
 		t.Errorf("got %+v, want %+v", got, want)
 	}

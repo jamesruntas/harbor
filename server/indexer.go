@@ -25,6 +25,16 @@ func newExiftool(path string) (*exiftool.Exiftool, error) {
 	return exiftool.NewExiftool(exiftool.SetExiftoolBinaryPath(path), exiftool.CoordFormant("%+.6f"))
 }
 
+// fieldReader returns a function that reads a metadata field as text.
+func fieldReader(fields map[string]interface{}) func(string) string {
+	return func(key string) string {
+		if v, ok := fields[key]; ok {
+			return fmt.Sprintf("%v", v)
+		}
+		return ""
+	}
+}
+
 // fieldNumber reads a metadata field that ExifTool may return as text.
 func fieldNumber(fields map[string]interface{}, key string) float64 {
 	switch v := fields[key].(type) {
@@ -109,37 +119,28 @@ func indexFile(path string, et *exiftool.Exiftool, db *sql.DB, thumb *Thumbnaile
 		getFloat = func(string) float64 { return 0 }
 	} else {
 		m := results[0]
-		getString = func(key string) string {
-			if v, ok := m.Fields[key]; ok {
-				return fmt.Sprintf("%v", v)
-			}
-			return ""
-		}
+		getString = fieldReader(m.Fields)
 		getFloat = func(key string) float64 {
 			return fieldNumber(m.Fields, key)
 		}
 	}
 
-	// Videos use CreateDate; photos use DateTimeOriginal. Check both.
-	dateTaken := getString("DateTimeOriginal")
-	if dateTaken == "" {
-		dateTaken = getString("CreateDate")
-	}
-	// Videos saved from other apps often have an all-zero date, which means unknown.
-	if strings.HasPrefix(dateTaken, "0000") {
-		dateTaken = ""
+	var duration any // photos have none
+	if mediaKind(path) == kindVideo {
+		duration = videoLength(getString, thumb.ffmpegPath, path)
 	}
 
 	result, err := db.Exec(`INSERT OR IGNORE INTO media
-		(path, filename, date_taken, latitude, longitude, make, model)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		(path, filename, date_taken, latitude, longitude, make, model, duration)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		path,
 		filepath.Base(path),
-		dateTaken,
+		dateTaken(path, getString),
 		getFloat("GPSLatitude"),
 		getFloat("GPSLongitude"),
 		getString("Make"),
 		getString("Model"),
+		duration,
 	)
 	if err != nil {
 		log.Printf("db insert error for %s: %v", filepath.Base(path), err)
@@ -236,7 +237,7 @@ func indexFolder(folderPath string, exiftoolPath string, db *sql.DB, thumb *Thum
 		return fmt.Errorf("cannot list the library: %w", err)
 	}
 
-	return filepath.Walk(folderPath, func(path string, info os.FileInfo, err error) error {
+	err = filepath.Walk(folderPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
@@ -251,4 +252,6 @@ func indexFolder(folderPath string, exiftoolPath string, db *sql.DB, thumb *Thum
 		}
 		return nil
 	})
+	updateVideos(et, db, thumb.ffmpegPath) // last, because it takes minutes the first time
+	return err
 }

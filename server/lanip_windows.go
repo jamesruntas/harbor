@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"log"
+	"net"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -40,6 +41,34 @@ func getLANIP() string {
 		}
 	}
 	return best
+}
+
+// getTailscaleIP returns this PC's address in the user's Tailscale network, which the
+// phone can reach from anywhere, or "" if Tailscale is not installed or not connected.
+func getTailscaleIP() string {
+	adapters, err := networkAdapters()
+	if err != nil {
+		log.Printf("cannot list network adapters: %v", err)
+		return ""
+	}
+	for a := adapters; a != nil; a = a.Next {
+		if a.OperStatus != windows.IfOperStatusUp || windows.UTF16PtrToString(a.FriendlyName) != "Tailscale" {
+			continue
+		}
+		for u := a.FirstUnicastAddress; u != nil; u = u.Next {
+			if ip := u.Address.IP().To4(); isTailscaleIP(ip) {
+				return ip.String()
+			}
+		}
+	}
+	return ""
+}
+
+// isTailscaleIP reports whether an address is between 100.64 and 100.127, where all of
+// Tailscale's are. While it is signed out, its adapter has another one.
+func isTailscaleIP(ip net.IP) bool {
+	ip = ip.To4()
+	return ip != nil && ip[0] == 100 && ip[1]&0xC0 == 64
 }
 
 func hasIPv4Gateway(a *windows.IpAdapterAddresses) bool {

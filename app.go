@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -216,17 +217,34 @@ func (a *App) GetMonths() string {
 	return string(body)
 }
 
-// GetMedia returns one page of media as a JSON string.
-// year=0 and month=0 return all items with no date filter.
-func (a *App) GetMedia(year, month, offset int) string {
-	u := fmt.Sprintf("%s/api/media?year=%d&month=%d&offset=%d", serverBase, year, month, offset)
-	resp, err := a.http.Get(u)
+// CallServer sends one request to the server and returns the JSON answer. Errors come
+// back as {"error": "..."}. The page can't do this itself: it runs at another address.
+func (a *App) CallServer(method, path, body string) string {
+	fail := func(message string) string {
+		answer, _ := json.Marshal(map[string]string{"error": message})
+		return string(answer)
+	}
+	if !strings.HasPrefix(path, "/api/") {
+		return fail("not a Harbor request")
+	}
+	req, err := http.NewRequest(method, serverBase+path, strings.NewReader(body))
 	if err != nil {
-		return fmt.Sprintf("Error: %v", err)
+		return fail(err.Error())
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := a.http.Do(req)
+	if err != nil {
+		return fail("Harbor's server does not answer.")
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	return string(body)
+	answer, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fail(err.Error())
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fail(strings.TrimSpace(string(answer)))
+	}
+	return string(answer)
 }
 
 // StartTakeout begins a Google Takeout import from a folder of ZIPs.

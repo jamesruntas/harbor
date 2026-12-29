@@ -1,22 +1,16 @@
 package main
 
 import (
-	"context"
-	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
-	"sync"
-
-	"tailscale.com/tsnet"
-	"tailscale.com/types/logger"
 )
 
 const (
-	localAddr  = "0.0.0.0:4242"
-	tsHostname = "harbor"
+	port      = "4242"
+	localAddr = "0.0.0.0:" + port
 )
 
 // resolveToolPath returns the path to a tool binary.
@@ -33,23 +27,6 @@ func resolveToolPath(name string, toolsDir string) string {
 		log.Fatalf("cannot resolve executable path: %v", err)
 	}
 	return filepath.Join(filepath.Dir(exe), "tools", name)
-}
-
-// dedupLogger returns a Logf func that prints each unique message only once.
-// Prevents tsnet from spamming the auth URL every 5 seconds.
-func dedupLogger() logger.Logf {
-	var mu sync.Mutex
-	seen := map[string]bool{}
-	return func(format string, args ...any) {
-		msg := fmt.Sprintf(format, args...)
-		mu.Lock()
-		first := !seen[msg]
-		seen[msg] = true
-		mu.Unlock()
-		if first {
-			log.Print(msg)
-		}
-	}
 }
 
 func main() {
@@ -77,7 +54,6 @@ func main() {
 	thumbDir      := filepath.Join(dataDir, "thumbnails")
 	gridDir       := filepath.Join(dataDir, "grid-thumbnails")
 	previewDir    := filepath.Join(dataDir, "previews")
-	tsnetDir      := filepath.Join(dataDir, "tsnet-state")
 
 	db         := initDB(dbPath)
 	thumb      := newThumbnailer(ffmpegPath, thumbDir, thumbScale)
@@ -86,6 +62,7 @@ func main() {
 	broker     := newBroker()
 	bj         := newBackupJob(dataDir)
 	movies     := newMovieLibrary(db, ffmpegPath, dataDir, broker)
+	light      := newLightVideos(ffmpegPath, filepath.Join(dataDir, "light-videos"), db)
 
 	if s.MediaFolder != "" {
 		removeStaleUploads(s.MediaFolder)
@@ -109,45 +86,16 @@ func main() {
 		movies.start(s.MoviesFolder)
 	}
 
+	go light.run()
+
 	mux := http.NewServeMux()
-	registerHandlers(mux, exiftoolPath, cfg, db, thumb, grid, preview, movies, broker, ij, bj)
+	registerHandlers(mux, exiftoolPath, cfg, db, thumb, grid, preview, movies, light, broker, ij, bj)
 	handler := AuthMiddleware(cfg.get().APIToken, mux)
 
-	// Local listener — used by the Wails UI
-	go func() {
-		log.Printf("local server listening on %s", localAddr)
-		if err := http.ListenAndServe(localAddr, handler); err != nil {
-			log.Fatalf("local server error: %v", err)
-		}
-	}()
-
-	// tsnet listener — remote access via Tailscale (no router config needed).
-	// Skipped with "no_tailscale" in settings.json, or HARBOR_NO_TSNET=1 in dev.
-	if s.NoTailscale || os.Getenv("HARBOR_NO_TSNET") != "" {
-		log.Print("tsnet disabled — local only")
-		select {} // block forever; local server goroutine keeps running
+	// For the window, and for the iPhone over home Wi-Fi or this PC's Tailscale.
+	log.Printf("server listening on %s", localAddr)
+	if ip := getTailscaleIP(); ip != "" {
+		log.Printf("reachable through Tailscale at http://%s:%s", ip, port)
 	}
-
-	srv := &tsnet.Server{
-		Hostname: tsHostname,
-		Dir:      tsnetDir, // %AppData%\Harbor\tsnet-state
-		Logf:     dedupLogger(),
-	}
-	defer srv.Close()
-
-	log.Print("tsnet: waiting for Tailscale auth...")
-	if _, err := srv.Up(context.Background()); err != nil {
-		log.Fatalf("tsnet auth failed: %v", err)
-	}
-
-	ip4, _ := srv.TailscaleIPs()
-	log.Printf("tsnet ready — remote access at http://%s  (or http://%s)", ip4, tsHostname)
-
-	ln, err := srv.Listen("tcp", ":80")
-	if err != nil {
-		log.Fatalf("tsnet listen error: %v", err)
-	}
-	defer ln.Close()
-
-	log.Fatal(http.Serve(ln, handler))
+	log.Fatalf("server error: %v", http.ListenAndServe(localAddr, handler))
 }

@@ -21,7 +21,6 @@ type Settings struct {
 
 	// Only changed by editing settings.json, never through the API.
 	IPhoneAppDir string `json:"iphone_app_dir,omitempty"` // the harborapp folder; Harbor then runs Expo
-	NoTailscale  bool   `json:"no_tailscale,omitempty"`   // home network only
 }
 
 // settingsStore wraps Settings with a mutex for concurrent API access.

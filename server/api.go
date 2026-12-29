@@ -22,6 +22,8 @@ type MediaItem struct {
 	Longitude float64 `json:"longitude,omitempty"`
 	Make      string  `json:"make,omitempty"`
 	Model     string  `json:"model,omitempty"`
+	Duration  float64 `json:"duration,omitempty"` // seconds, for videos
+	Favorite  bool    `json:"favorite,omitempty"`
 }
 
 type MonthBucket struct {
@@ -67,7 +69,7 @@ func (j *job) start(folderPath string, exiftoolPath string, db *sql.DB, thumb *T
 }
 
 // AuthMiddleware skips auth for loopback (Wails UI) and enforces bearer token
-// for all other connections (tsnet / iOS app over Tailscale).
+// for all other connections (the iPhone, at home or through Tailscale).
 func AuthMiddleware(token string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The key in these addresses stands in for the token, for one video only.
@@ -102,29 +104,38 @@ func uniquePath(dir, filename string) string {
 	}
 }
 
-func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStore, db *sql.DB, thumb, grid, preview *Thumbnailer, movies *movieLibrary, broker *Broker, j *job, bj *backupJob) {
+func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStore, db *sql.DB, thumb, grid, preview *Thumbnailer, movies *movieLibrary, light *lightVideos, broker *Broker, j *job, bj *backupJob) {
 	tj := newTakeoutJob()
 
 	// GET /api/media?year=0&month=0&offset=0 — paginated media list (100 per page).
-	// year=0 and month=0 mean no filter (return all).
+	// year=0 and month=0 mean no filter (return all). album=<id> and favorite=1 narrow it.
 	mux.HandleFunc("GET /api/media", func(w http.ResponseWriter, r *http.Request) {
 		const pageSize = 100
 		q := r.URL.Query()
 		offset, _ := strconv.Atoi(q.Get("offset"))
 		year, _   := strconv.Atoi(q.Get("year"))
 		month, _  := strconv.Atoi(q.Get("month"))
+		album, _  := strconv.ParseInt(q.Get("album"), 10, 64)
 
 		// Build WHERE clause dynamically based on filters.
 		where := `WHERE (? = 0 OR CAST(SUBSTR(date_taken, 1, 4) AS INTEGER) = ?)
 		      AND (? = 0 OR CAST(SUBSTR(date_taken, 6, 2) AS INTEGER) = ?)`
 		args := []any{year, year, month, month}
+		if album != 0 {
+			where += ` AND id IN (SELECT media_id FROM album_media WHERE album_id = ?)`
+			args = append(args, album)
+		}
+		if q.Get("favorite") == "1" {
+			where += ` AND favorite = 1`
+		}
 
 		var total int
 		db.QueryRow(`SELECT COUNT(*) FROM media `+where, args...).Scan(&total)
 
 		rows, err := db.Query(
-			`SELECT id, filename, date_taken, latitude, longitude, make, model
-			 FROM media `+where+` ORDER BY date_taken DESC LIMIT ? OFFSET ?`,
+			`SELECT id, filename, COALESCE(date_taken, ''), COALESCE(latitude, 0), COALESCE(longitude, 0),
+			   COALESCE(make, ''), COALESCE(model, ''), COALESCE(duration, 0), favorite
+			 FROM media `+where+` ORDER BY date_taken DESC, id DESC LIMIT ? OFFSET ?`,
 			append(args, pageSize, offset)...,
 		)
 		if err != nil {
@@ -136,7 +147,7 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 		var items []MediaItem
 		for rows.Next() {
 			var item MediaItem
-			rows.Scan(&item.ID, &item.Filename, &item.DateTaken, &item.Latitude, &item.Longitude, &item.Make, &item.Model)
+			rows.Scan(&item.ID, &item.Filename, &item.DateTaken, &item.Latitude, &item.Longitude, &item.Make, &item.Model, &item.Duration, &item.Favorite)
 			items = append(items, item)
 		}
 		if items == nil {
@@ -200,7 +211,7 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 			http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		s.APIToken, s.IPhoneAppDir, s.NoTailscale = current.APIToken, current.IPhoneAppDir, current.NoTailscale
+		s.APIToken, s.IPhoneAppDir = current.APIToken, current.IPhoneAppDir
 		if s.MediaFolder == "" {
 			http.Error(w, "media_folder is required", http.StatusBadRequest)
 			return
@@ -317,6 +328,8 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 
 	registerMovieHandlers(mux, cfg, db, movies)
 
+	registerLightVideoHandlers(mux, db, light)
+
 	// ── Google Takeout import ─────────────────────────────────────────────────
 
 	// POST /api/takeout/start — begin import from a folder of Takeout ZIPs.
@@ -362,21 +375,24 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 
 	registerUploadHandlers(mux, cfg, &uploader{exiftoolPath: exiftoolPath, db: db, thumb: thumb, broker: broker}, tj.busy)
 
-	registerLibraryHandlers(mux, cfg, db, &mediaRemover{db: db, thumbs: []*Thumbnailer{thumb, grid, preview}, trash: recycle}, broker, tj.busy)
+	registerLibraryHandlers(mux, cfg, db, &mediaRemover{db: db, thumbs: []*Thumbnailer{thumb, grid, preview}, light: light, trash: recycle}, broker, tj.busy)
+
+	registerAlbumHandlers(mux, db, broker)
 
 	// ── Pairing ───────────────────────────────────────────────────────────────
 
-	// GET /api/pairing — returns LAN URL, Tailscale URL, and token for iOS QR pairing.
-	// The iOS app scans a QR code encoding this URL once on first launch, then stores
-	// the result in Keychain — no hardcoded network configuration needed.
+	// GET /api/pairing — this PC's addresses and the token. The iPhone scans them as a
+	// QR code once, and asks again later in case an address changed.
 	mux.HandleFunc("GET /api/pairing", func(w http.ResponseWriter, r *http.Request) {
-		ip := getLANIP()
-		token := cfg.get().APIToken
+		remote := ""
+		if ip := getTailscaleIP(); ip != "" {
+			remote = "http://" + ip + ":" + port
+		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{
-			"lan_url":       "http://" + ip + ":4242",
-			"tailscale_url": "http://harbor",
-			"token":         token,
+			"lan_url":       "http://" + getLANIP() + ":" + port,
+			"tailscale_url": remote,
+			"token":         cfg.get().APIToken,
 		})
 	})
 
