@@ -1202,7 +1202,7 @@ export default function App() {
           onClose={() => setSelected(null)}
           onPrev={handlePrev}
           onNext={handleNext}
-          actions={<ViewerActions key={selected.id} item={selected} albums={albums} onFavorite={setFavorite} onAlbumsChanged={loadAlbums} />}
+          actions={<ViewerActions key={`actions-${selected.id}`} item={selected} albums={albums} onFavorite={setFavorite} onAlbumsChanged={loadAlbums} />}
         />
       )}
 
