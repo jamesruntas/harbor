@@ -79,3 +79,9 @@ With `iphone_app_dir`, Harbor also runs Expo and shows a code in Settings that o
 - Search
 - Shows and seasons in the Windows window, which still lists movie files
 - iCloud import
+
+## License
+
+[MIT](LICENSE)
+
+One library the server uses, [go-exiftool](https://github.com/barasher/go-exiftool), is under GPL-3.0. Harbor's own code stays MIT, but if you share a built `server.exe`, the GPL applies to that program as a whole: offer its source along with it.
