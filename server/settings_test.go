@@ -14,7 +14,7 @@ func TestSavingSettingsKeepsWhatWasNotSent(t *testing.T) {
 		MediaFolder: `D:\Photos`, BackupDest: `E:\Backup`, APIToken: "secret", IPhoneAppDir: `D:\app`, NoTailscale: true,
 	}}
 	mux := http.NewServeMux()
-	registerHandlers(mux, "", store, nil, nil, nil, nil, nil, newBroker(), &job{status: "idle"}, newBackupJob(t.TempDir()))
+	registerHandlers(mux, "", store, nil, nil, nil, nil, newMovieLibrary(nil, "", t.TempDir(), newBroker()), newBroker(), &job{status: "idle"}, newBackupJob(t.TempDir()))
 
 	body := `{"media_folder":"D:\\New","api_token":"","iphone_app_dir":"D:\\other","no_tailscale":false}`
 	w := httptest.NewRecorder()

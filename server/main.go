@@ -77,16 +77,15 @@ func main() {
 	thumbDir      := filepath.Join(dataDir, "thumbnails")
 	gridDir       := filepath.Join(dataDir, "grid-thumbnails")
 	previewDir    := filepath.Join(dataDir, "previews")
-	movieThumbDir := filepath.Join(dataDir, "movie-thumbnails")
 	tsnetDir      := filepath.Join(dataDir, "tsnet-state")
 
 	db         := initDB(dbPath)
 	thumb      := newThumbnailer(ffmpegPath, thumbDir, thumbScale)
 	grid       := newThumbnailer(ffmpegPath, gridDir, gridScale)
 	preview    := newThumbnailer(ffmpegPath, previewDir, previewScale)
-	movieThumb := newThumbnailer(ffmpegPath, movieThumbDir, thumbScale)
 	broker     := newBroker()
 	bj         := newBackupJob(dataDir)
+	movies     := newMovieLibrary(db, ffmpegPath, dataDir, broker)
 
 	if s.MediaFolder != "" {
 		removeStaleUploads(s.MediaFolder)
@@ -105,8 +104,13 @@ func main() {
 		ij.start(s.MediaFolder, exiftoolPath, db, thumb, broker)
 	}
 
+	os.RemoveAll(filepath.Join(dataDir, "movie-thumbnails")) // now in movie-stills
+	if s.MoviesFolder != "" {
+		movies.start(s.MoviesFolder)
+	}
+
 	mux := http.NewServeMux()
-	registerHandlers(mux, exiftoolPath, cfg, db, thumb, grid, preview, movieThumb, broker, ij, bj)
+	registerHandlers(mux, exiftoolPath, cfg, db, thumb, grid, preview, movies, broker, ij, bj)
 	handler := AuthMiddleware(cfg.get().APIToken, mux)
 
 	// Local listener — used by the Wails UI

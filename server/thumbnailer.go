@@ -30,6 +30,7 @@ type Thumbnailer struct {
 	cacheDir   string
 	scale      string        // FFmpeg scale filter arguments
 	sem        chan struct{} // limits concurrent FFmpeg processes
+	startAt    func(id int64) float64 // seconds into a video to take the picture; may be nil
 
 	mu       sync.Mutex
 	inflight map[int64]chan struct{} // closed when that id finishes generating
@@ -138,15 +139,20 @@ func (t *Thumbnailer) generate(id int64, sourcePath string) {
 
 	for _, input := range inputs {
 		// -vframes 1 extracts the first frame (works for video too).
-		cmd := exec.Command(t.ffmpegPath,
-			"-y",
+		args := []string{"-y"}
+		if t.startAt != nil {
+			if at := t.startAt(id); at > 0 {
+				args = append(args, "-ss", fmt.Sprintf("%.1f", at))
+			}
+		}
+		cmd := exec.Command(t.ffmpegPath, append(args,
 			"-i", sourcePath,
 			"-filter_complex", "["+input+"]scale="+t.scale+"[out]",
 			"-map", "[out]",
 			"-vframes", "1",
 			"-q:v", "3",
 			tmpPath,
-		)
+		)...)
 		out, err := cmd.CombinedOutput()
 		if err == nil {
 			err = os.Rename(tmpPath, outPath)

@@ -139,3 +139,30 @@ func TestTwoEmptyFilesAreNotGuessed(t *testing.T) {
 		t.Errorf("got %s, %v", status, err)
 	}
 }
+
+func TestHasComparesContents(t *testing.T) {
+	media := t.TempDir()
+	path := filepath.Join(media, "2025-06", "2025-06-15T120000_IMG_1_edit.jpg")
+	write(t, path, "hello", taken)
+	write(t, filepath.Join(media, "empty.jpg"), "", taken)
+	const hello = "5D41402ABC4B2A76B9719D911017C592"
+	u := testUploader()
+	for _, c := range []struct {
+		size int64
+		sum  string
+		want bool
+	}{
+		{5, hello, true},
+		{5, "00000000000000000000000000000000", false}, // same size, other contents
+		{6, hello, false},
+		{0, "d41d8cd98f00b204e9800998ecf8427e", false}, // an empty file is not a photo
+	} {
+		if got, err := u.has(c.size, c.sum, media); got != c.want || err != nil {
+			t.Errorf("%d %s: got %v, %v", c.size, c.sum, got, err)
+		}
+	}
+	os.Remove(path) // the listing still has it
+	if got, _ := u.has(5, hello, media); got {
+		t.Error("a file that is gone must be sent again")
+	}
+}

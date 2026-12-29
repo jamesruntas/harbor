@@ -9,7 +9,7 @@ This repository holds the Windows app and its server. The iPhone app is in [harb
 - **Photos and videos:** finds and dates everything in one folder, and shows it by year and month.
 - **iPhone:** pairs with a QR code. The app uploads new photos over home Wi-Fi, browses the library, saves originals back to the phone and deletes.
 - **Google Takeout import:** give it the folder of ZIPs. It restores the dates, skips photos you already have and shows a preview before copying anything.
-- **Movies and TV:** streams from a second folder.
+- **Movies and TV:** sorts a second folder into shows, seasons, extras and movies, and plays them on the iPhone, MKV and AVI included.
 - **Backup:** copies the photo folder to another drive with one click. It never removes files from the backup.
 
 Deleted photos go to the Windows Recycle Bin.
@@ -62,11 +62,13 @@ With `iphone_app_dir`, Harbor also runs Expo and shows a code in Settings that o
 - **Empty files** are left on disk but hidden until they have content.
 - **`server\cgo_windows.go`** strips the debug data that makes Windows refuse to run the server.
 - **`frontend\wailsjs`** is edited by hand when a method is added to `app.go`.
+- **Movies and TV** are sorted by name alone (`server\movienames.go`): `Show/Season 1/Show S01E02 Title.mkv`, `Movie (1999)/Movie.mkv`, and an `Extras` folder in either. Pictures named `cover` or `poster` next to them become covers.
+- **Playing on iPhone** (`server\playback.go`): MKVs with H.264 or HEVC are copied into an MP4 without losing quality. Other formats are converted while they play, on the graphics card if possible. Results are kept in `%APPDATA%\Harbor\playback`, up to 20 GB; the originals are never changed. To test with FFmpeg, set `HARBOR_TEST_FFMPEG` to `ffmpeg.exe`.
 - **Takeout** unpacks the whole export in `%TEMP%` first, so it needs that much free space.
 
 ## Not done yet
 
 - A finished installer (`harbor.iss` is a start)
 - Search, and views for albums and favourites
-- Movie details and posters, and reliable thumbnails for MKV
+- Shows and seasons in the Windows window, which still lists movie files
 - iCloud import

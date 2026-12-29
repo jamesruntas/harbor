@@ -161,6 +161,22 @@ The phone asks which photos are missing, then sends them one by one. Both reques
 | `send` | Upload it |
 | `skip` | Harbor does not store it: unsupported type, or Snapchat chat media (`cm-chat-media-*`) |
 
+### `POST /api/upload/have`
+
+Whether the library has a file with exactly this content, so it need not be sent.
+
+**Request**
+```json
+{ "size": 2481033, "md5": "5d41402abc4b2a76b9719d911017c592" }
+```
+
+**Response**
+```json
+{ "have": true }
+```
+
+---
+
 ### `POST /api/upload`
 
 Upload one photo or video. The request body is the file itself, of any size.
@@ -192,6 +208,63 @@ The file is saved as `media_folder/2025-06/2025-06-15T120000_IMG_0099.HEIC`, wit
 
 ## Movies & TV
 
+### `GET /api/movies/library`
+
+Every show and movie, sorted by title. Harbor works out what a file is from its folder and file names.
+
+**Response**
+```json
+{
+  "folder_set": true,
+  "titles": [
+    {
+      "key": "harbor-lights",
+      "kind": "show",
+      "title": "Harbor Lights",
+      "poster": "1x9k2",
+      "backdrop": "7dq03",
+      "still": 12,
+      "seasons": [
+        { "number": 1, "cover": "4bb8z", "episodes": [{ "id": 12, "number": 1, "title": "The Buoy", "seconds": 1740.3 }] }
+      ],
+      "extras": [{ "id": 40, "group": "Interviews", "title": "The Crew", "seconds": 301 }]
+    },
+    { "key": "movie-the-long-pier-1999", "kind": "movie", "title": "The Long Pier", "year": 1999, "still": 50, "movie": { "id": 50, "title": "The Long Pier", "seconds": 6120 } }
+  ]
+}
+```
+
+- Season `0` holds the specials. An episode has `last` when its file holds several, and `broken: true` when the file is unfinished or damaged.
+- `poster` (upright), `backdrop` (wide) and `cover` are versions of a picture, for caching. They are left out if there is none; then use the thumbnail of the video in `still`.
+
+---
+
+### `GET /api/movies/cover/{key}`
+
+A picture from the movies folder. **Query params:** `kind` (`poster` or `backdrop`), or `season` for the cover of a season.
+
+---
+
+### `POST /api/movies/{id}/play`
+
+Gets a video ready for iPhone and returns the address to play it from.
+
+| Status | Meaning |
+|---|---|
+| `200` | `{"url": "/play/<key>/index.m3u8"}` or `{"url": "/play/<key>/video.mp4"}` |
+| `202` | Still getting ready: ask again |
+| `422` | It can't be played. The text says why |
+
+Addresses under `/play/` need no token, because players don't send it with every request. The random key gives access to that one video, and stops working 12 hours after it was last used or when Harbor closes.
+
+---
+
+### `POST /api/movies/index`
+
+Looks for new, changed and removed files in the movies folder. `GET /api/movies/index/status` returns the progress.
+
+---
+
 ### `GET /api/movies`
 
 Paginated movie list, sorted alphabetically.
@@ -217,13 +290,13 @@ Paginated movie list, sorted alphabetically.
 
 ### `GET /api/movies/thumbnail/{id}`
 
-200px JPEG first-frame thumbnail. Reliable for MP4/MOV; hit-and-miss on MKV.
+480px JPEG of a scene about a fifth into the video. `404` for a damaged file.
 
 ---
 
 ### `GET /api/movies/stream/{id}`
 
-Original movie file with range-request support.
+Original movie file with range-request support. iPhones only play some of these; use `play` instead.
 
 ---
 

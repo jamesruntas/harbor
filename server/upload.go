@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/md5"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -109,6 +111,34 @@ func (u *uploader) check(items []phoneItem, mediaFolder string) ([]string, error
 		}
 	}
 	return out, nil
+}
+
+// has reports whether the library holds a file with exactly this content.
+func (u *uploader) has(size int64, sum string, mediaFolder string) (bool, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	lib, err := u.library(mediaFolder)
+	if err != nil || size <= 0 {
+		return false, err
+	}
+	for _, path := range lib.bySize[size] {
+		// The listing may be a minute old, so look at the file itself.
+		if got, n, err := md5File(path); err == nil && n == size && strings.EqualFold(got, sum) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func md5File(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := md5.New()
+	n, err := io.Copy(h, f)
+	return hex.EncodeToString(h.Sum(nil)), n, err
 }
 
 // receive stores one file and returns what happened ("added", "filled" an empty file,
@@ -223,7 +253,7 @@ func (u *uploader) index(path string, taken time.Time) {
 	u.broker.publish("new-file")
 }
 
-// registerUploadHandlers adds the two requests the phone uses. importing reports
+// registerUploadHandlers adds the requests the phone uses to upload. importing reports
 // whether a Takeout import is under way: it has already compared its photos with the
 // library, so anything arriving now could end up stored twice.
 func registerUploadHandlers(mux *http.ServeMux, cfg *settingsStore, u *uploader, importing func() bool) {
@@ -261,6 +291,31 @@ func registerUploadHandlers(mux *http.ServeMux, cfg *settingsStore, u *uploader,
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{"results": results})
+	})
+
+	// POST /api/upload/have — is a file with exactly this content in the library? It saves
+	// sending one again. MD5, because that is what the phone can work out itself.
+	mux.HandleFunc("POST /api/upload/have", func(w http.ResponseWriter, r *http.Request) {
+		mediaFolder := ready(w)
+		if mediaFolder == "" {
+			return
+		}
+		var req struct {
+			Size int64  `json:"size"`
+			MD5  string `json:"md5"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&req); err != nil || len(req.MD5) != 32 {
+			http.Error(w, "size and md5 are required", http.StatusBadRequest)
+			return
+		}
+		have, err := u.has(req.Size, req.MD5, mediaFolder)
+		if err != nil {
+			log.Printf("upload: %v", err)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]bool{"have": have})
 	})
 
 	// POST /api/upload — receive one photo or video. The body is the file itself, so

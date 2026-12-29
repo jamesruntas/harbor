@@ -70,6 +70,11 @@ func (j *job) start(folderPath string, exiftoolPath string, db *sql.DB, thumb *T
 // for all other connections (tsnet / iOS app over Tailscale).
 func AuthMiddleware(token string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The key in these addresses stands in for the token, for one video only.
+		if playAddress.MatchString(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)
 		if host == "127.0.0.1" || host == "::1" {
 			next.ServeHTTP(w, r)
@@ -97,7 +102,7 @@ func uniquePath(dir, filename string) string {
 	}
 }
 
-func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStore, db *sql.DB, thumb, grid, preview, movieThumb *Thumbnailer, broker *Broker, j *job, bj *backupJob) {
+func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStore, db *sql.DB, thumb, grid, preview *Thumbnailer, movies *movieLibrary, broker *Broker, j *job, bj *backupJob) {
 	tj := newTakeoutJob()
 
 	// GET /api/media?year=0&month=0&offset=0 — paginated media list (100 per page).
@@ -310,140 +315,7 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 
 	// ── Movies & TV ───────────────────────────────────────────────────────────
 
-	mj := &job{status: "idle"}
-
-	// GET /api/movies?offset=N — paginated movie list.
-	mux.HandleFunc("GET /api/movies", func(w http.ResponseWriter, r *http.Request) {
-		const pageSize = 100
-		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
-
-		var total int
-		db.QueryRow(`SELECT COUNT(*) FROM movies`).Scan(&total)
-
-		rows, err := db.Query(
-			`SELECT id, filename, size, modified_at FROM movies ORDER BY filename ASC LIMIT ? OFFSET ?`,
-			pageSize, offset,
-		)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		defer rows.Close()
-
-		type MovieItem struct {
-			ID         int64  `json:"id"`
-			Filename   string `json:"filename"`
-			Size       int64  `json:"size"`
-			ModifiedAt string `json:"modified_at"`
-		}
-		var items []MovieItem
-		for rows.Next() {
-			var m MovieItem
-			rows.Scan(&m.ID, &m.Filename, &m.Size, &m.ModifiedAt)
-			items = append(items, m)
-		}
-		if items == nil {
-			items = []MovieItem{}
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"items": items, "total": total})
-	})
-
-	// POST /api/movies/index — scan movies_folder, background job.
-	mux.HandleFunc("POST /api/movies/index", func(w http.ResponseWriter, r *http.Request) {
-		folder := cfg.get().MoviesFolder
-		if folder == "" {
-			http.Error(w, "movies_folder not set — save it in Settings first", http.StatusBadRequest)
-			return
-		}
-
-		mj.mu.Lock()
-		running := mj.status == "running"
-		mj.mu.Unlock()
-		if running {
-			http.Error(w, "index already running", http.StatusConflict)
-			return
-		}
-
-		mj.mu.Lock()
-		mj.status = "running"
-		mj.indexed = 0
-		mj.errMsg = ""
-		mj.mu.Unlock()
-
-		go func() {
-			err := indexMovies(folder, db, movieThumb, func() {
-				mj.mu.Lock()
-				mj.indexed++
-				mj.mu.Unlock()
-			})
-			mj.mu.Lock()
-			if err != nil {
-				mj.status = "error"
-				mj.errMsg = err.Error()
-			} else {
-				mj.status = "done"
-			}
-			mj.mu.Unlock()
-			broker.publish("movies-done")
-		}()
-
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"status":"started"}`))
-	})
-
-	// GET /api/movies/index/status — poll movie indexing progress.
-	mux.HandleFunc("GET /api/movies/index/status", func(w http.ResponseWriter, r *http.Request) {
-		mj.mu.Lock()
-		status := mj.status
-		indexed := mj.indexed
-		errMsg := mj.errMsg
-		mj.mu.Unlock()
-
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
-			"status":  status,
-			"indexed": indexed,
-			"error":   errMsg,
-		})
-	})
-
-	// GET /api/movies/stream/{id} — serve original movie file with range-request support.
-	mux.HandleFunc("GET /api/movies/stream/{id}", func(w http.ResponseWriter, r *http.Request) {
-		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-		if err != nil {
-			http.Error(w, "invalid id", http.StatusBadRequest)
-			return
-		}
-		var filePath string
-		if err := db.QueryRow(`SELECT path FROM movies WHERE id = ?`, id).Scan(&filePath); err != nil {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
-		f, err := os.Open(filePath)
-		if err != nil {
-			http.Error(w, "file error", http.StatusInternalServerError)
-			return
-		}
-		defer f.Close()
-		fi, err := f.Stat()
-		if err != nil {
-			http.Error(w, "file error", http.StatusInternalServerError)
-			return
-		}
-		http.ServeContent(w, r, filepath.Base(filePath), fi.ModTime(), f)
-	})
-
-	// GET /api/movies/thumbnail/{id} — serve cached movie thumbnail JPEG.
-	mux.HandleFunc("GET /api/movies/thumbnail/{id}", func(w http.ResponseWriter, r *http.Request) {
-		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-		if err != nil {
-			http.Error(w, "invalid id", http.StatusBadRequest)
-			return
-		}
-		movieThumb.serve(w, r, id, "")
-	})
+	registerMovieHandlers(mux, cfg, db, movies)
 
 	// ── Google Takeout import ─────────────────────────────────────────────────
 

@@ -44,5 +44,8 @@ func initDB(path string) *sql.DB {
 		size        INTEGER,
 		modified_at TEXT
 	)`)
+	// Added later. No duration means the file has not been looked at yet.
+	db.Exec(`ALTER TABLE movies ADD COLUMN duration REAL`)
+	db.Exec(`ALTER TABLE movies ADD COLUMN broken INTEGER NOT NULL DEFAULT 0`)
 	return db
 }
