@@ -42,6 +42,10 @@ export function GetPairing() {
   return window['go']['main']['App']['GetPairing']();
 }
 
+export function GetPhoneApp() {
+  return window['go']['main']['App']['GetPhoneApp']();
+}
+
 export function GetSettings() {
   return window['go']['main']['App']['GetSettings']();
 }

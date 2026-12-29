@@ -12,23 +12,58 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
+	"golang.org/x/sys/windows"
 )
 
 const serverBase = "http://127.0.0.1:4242"
 
 type App struct {
-	ctx       context.Context
-	serverCmd *exec.Cmd
+	ctx   context.Context
+	http  *http.Client  // for the server; waits until it has started
+	ready chan struct{} // closed when the server answers, or will not start
+
+	serverJob windows.Handle
+
+	mu          sync.Mutex
+	closed      bool
+	expoJob     windows.Handle
+	phoneAppOn  bool
+	phoneAppErr string
+}
+
+func newApp() *App {
+	a := &App{ready: make(chan struct{})}
+	a.http = &http.Client{Transport: afterStart{a.ready}}
+	return a
+}
+
+// afterStart holds requests back until the server has started. The window opens
+// sooner than that, and without this it would show an empty library and no settings.
+type afterStart struct{ ready <-chan struct{} }
+
+func (t afterStart) RoundTrip(r *http.Request) (*http.Response, error) {
+	select {
+	case <-t.ready:
+		return http.DefaultTransport.RoundTrip(r)
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
+	}
 }
 
 // findServerBinary looks for the server binary next to the running executable
-// (production) or in the server/ subdirectory relative to the working directory
-// (development — run `go build -o server.exe .` inside server/ first).
+// (installed), or in the server/ folder of the project: relative to the working
+// directory, or to build/bin where the window is built.
 func findServerBinary() (string, error) {
 	if exe, err := os.Executable(); err == nil {
 		candidate := filepath.Join(filepath.Dir(exe), "server.exe")
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate, nil
+		}
+		candidate = filepath.Join(filepath.Dir(exe), "..", "..", "server", "server.exe")
 		if _, err := os.Stat(candidate); err == nil {
 			return candidate, nil
 		}
@@ -44,7 +79,23 @@ func findServerBinary() (string, error) {
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	go func() {
+		a.startServer()
+		close(a.ready)
+		a.startPhoneApp()
+	}()
+}
 
+// How long the server may take to start. It checks the whole library first.
+const serverStartTimeout = 60 * time.Second
+
+// startServer starts the server and returns when it answers. Its messages are in
+// server.log.
+func (a *App) startServer() {
+	if serverAnswers() {
+		log.Print("startup: the server is already running")
+		return
+	}
 	bin, err := findServerBinary()
 	if err != nil {
 		log.Printf("startup: %v", err)
@@ -53,23 +104,55 @@ func (a *App) startup(ctx context.Context) {
 
 	cmd := exec.Command(bin)
 	cmd.Dir = filepath.Dir(bin)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if err := cmd.Start(); err != nil {
+	job, err := startHidden(cmd)
+	if err != nil {
 		log.Printf("startup: failed to start server: %v", err)
 		return
 	}
+	a.mu.Lock()
+	if a.closed {
+		endJob(job)
+	} else {
+		a.serverJob = job
+	}
+	a.mu.Unlock()
 
-	a.serverCmd = cmd
+	ended := make(chan struct{})
+	go func() {
+		cmd.Wait()
+		close(ended)
+	}()
+	timeout := time.After(serverStartTimeout)
+	for !serverAnswers() {
+		select {
+		case <-ended:
+			log.Print("startup: the server stopped, see server.log")
+			return
+		case <-timeout:
+			log.Print("startup: the server does not answer")
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 	log.Printf("startup: server started (pid %d)", cmd.Process.Pid)
 }
 
-func (a *App) shutdown(ctx context.Context) {
-	if a.serverCmd != nil && a.serverCmd.Process != nil {
-		log.Printf("shutdown: stopping server (pid %d)", a.serverCmd.Process.Pid)
-		a.serverCmd.Process.Kill()
+func serverAnswers() bool {
+	client := http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(serverBase + "/api/index/status")
+	if err != nil {
+		return false
 	}
+	resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
+func (a *App) shutdown(ctx context.Context) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.closed = true
+	endJob(a.expoJob)
+	endJob(a.serverJob)
 }
 
 // PickFolder opens a native OS folder picker dialog and returns the selected path.
@@ -86,7 +169,7 @@ func (a *App) PickFolder() string {
 
 // GetSettings returns the server's current settings as a JSON string.
 func (a *App) GetSettings() string {
-	resp, err := http.Get(serverBase + "/api/settings")
+	resp, err := a.http.Get(serverBase + "/api/settings")
 	if err != nil {
 		return `{"error":"server unreachable"}`
 	}
@@ -98,7 +181,7 @@ func (a *App) GetSettings() string {
 // SaveSettings sends updated settings to the server and returns the saved state.
 // Expects a JSON string matching the Settings struct: {"media_folder":"...","tools_dir":"..."}.
 func (a *App) SaveSettings(jsonStr string) string {
-	resp, err := http.Post(
+	resp, err := a.http.Post(
 		serverBase+"/api/settings",
 		"application/json",
 		strings.NewReader(jsonStr),
@@ -114,7 +197,7 @@ func (a *App) SaveSettings(jsonStr string) string {
 // GetPairing returns what the iPhone app needs to connect, as the JSON string that
 // goes into the pairing QR code: {"lan_url","tailscale_url","token"}.
 func (a *App) GetPairing() string {
-	resp, err := http.Get(serverBase + "/api/pairing")
+	resp, err := a.http.Get(serverBase + "/api/pairing")
 	if err != nil {
 		return `{"error":"server unreachable"}`
 	}
@@ -125,7 +208,7 @@ func (a *App) GetPairing() string {
 
 // GetMonths returns the list of year/month buckets as a JSON string.
 func (a *App) GetMonths() string {
-	resp, err := http.Get(serverBase + "/api/months")
+	resp, err := a.http.Get(serverBase + "/api/months")
 	if err != nil {
 		return "[]"
 	}
@@ -138,7 +221,7 @@ func (a *App) GetMonths() string {
 // year=0 and month=0 return all items with no date filter.
 func (a *App) GetMedia(year, month, offset int) string {
 	u := fmt.Sprintf("%s/api/media?year=%d&month=%d&offset=%d", serverBase, year, month, offset)
-	resp, err := http.Get(u)
+	resp, err := a.http.Get(u)
 	if err != nil {
 		return fmt.Sprintf("Error: %v", err)
 	}
@@ -150,7 +233,7 @@ func (a *App) GetMedia(year, month, offset int) string {
 // StartTakeout begins a Google Takeout import from a folder of ZIPs.
 func (a *App) StartTakeout(folder string) string {
 	body := strings.NewReader(`{"folder":"` + strings.ReplaceAll(folder, `\`, `\\`) + `"}`)
-	resp, err := http.Post(serverBase+"/api/takeout/start", "application/json", body)
+	resp, err := a.http.Post(serverBase+"/api/takeout/start", "application/json", body)
 	if err != nil {
 		return fmt.Sprintf(`{"error":"%v"}`, err)
 	}
@@ -161,7 +244,7 @@ func (a *App) StartTakeout(folder string) string {
 
 // GetTakeoutStatus returns the current takeout job state as a JSON string.
 func (a *App) GetTakeoutStatus() string {
-	resp, err := http.Get(serverBase + "/api/takeout/status")
+	resp, err := a.http.Get(serverBase + "/api/takeout/status")
 	if err != nil {
 		return `{"phase":"error","error":"server unreachable"}`
 	}
@@ -172,7 +255,7 @@ func (a *App) GetTakeoutStatus() string {
 
 // ConfirmTakeout approves the import preview and starts copying files.
 func (a *App) ConfirmTakeout() string {
-	resp, err := http.Post(serverBase+"/api/takeout/confirm", "", nil)
+	resp, err := a.http.Post(serverBase+"/api/takeout/confirm", "", nil)
 	if err != nil {
 		return fmt.Sprintf(`{"error":"%v"}`, err)
 	}
@@ -183,7 +266,7 @@ func (a *App) ConfirmTakeout() string {
 
 // CancelTakeout cancels the import at the preview stage and cleans up.
 func (a *App) CancelTakeout() string {
-	resp, err := http.Post(serverBase+"/api/takeout/cancel", "", nil)
+	resp, err := a.http.Post(serverBase+"/api/takeout/cancel", "", nil)
 	if err != nil {
 		return fmt.Sprintf(`{"error":"%v"}`, err)
 	}
@@ -194,7 +277,7 @@ func (a *App) CancelTakeout() string {
 
 // GetMovies returns one page of indexed movies as a JSON string.
 func (a *App) GetMovies(offset int) string {
-	resp, err := http.Get(fmt.Sprintf("%s/api/movies?offset=%d", serverBase, offset))
+	resp, err := a.http.Get(fmt.Sprintf("%s/api/movies?offset=%d", serverBase, offset))
 	if err != nil {
 		return fmt.Sprintf("Error: %v", err)
 	}
@@ -205,7 +288,7 @@ func (a *App) GetMovies(offset int) string {
 
 // IndexMovies triggers the server to scan the configured movies folder.
 func (a *App) IndexMovies() string {
-	resp, err := http.Post(serverBase+"/api/movies/index", "", nil)
+	resp, err := a.http.Post(serverBase+"/api/movies/index", "", nil)
 	if err != nil {
 		return fmt.Sprintf(`{"error":"%v"}`, err)
 	}
@@ -216,7 +299,7 @@ func (a *App) IndexMovies() string {
 
 // GetMoviesStatus returns the current movie indexing job state as a JSON string.
 func (a *App) GetMoviesStatus() string {
-	resp, err := http.Get(serverBase + "/api/movies/index/status")
+	resp, err := a.http.Get(serverBase + "/api/movies/index/status")
 	if err != nil {
 		return `{"status":"error","error":"server unreachable"}`
 	}
@@ -227,7 +310,7 @@ func (a *App) GetMoviesStatus() string {
 
 // IndexFolder triggers the server to index a folder.
 func (a *App) IndexFolder(path string) string {
-	resp, err := http.PostForm(serverBase+"/api/index", url.Values{"path": {path}})
+	resp, err := a.http.PostForm(serverBase+"/api/index", url.Values{"path": {path}})
 	if err != nil {
 		return fmt.Sprintf("Error: %v", err)
 	}
@@ -238,7 +321,7 @@ func (a *App) IndexFolder(path string) string {
 
 // GetIndexStatus returns the current indexing job state as a JSON string.
 func (a *App) GetIndexStatus() string {
-	resp, err := http.Get(serverBase + "/api/index/status")
+	resp, err := a.http.Get(serverBase + "/api/index/status")
 	if err != nil {
 		return `{"status":"error","error":"server unreachable"}`
 	}
@@ -249,7 +332,7 @@ func (a *App) GetIndexStatus() string {
 
 // GetBackupDrives returns the list of drive roots as a JSON array.
 func (a *App) GetBackupDrives() string {
-	resp, err := http.Get(serverBase + "/api/backup/drives")
+	resp, err := a.http.Get(serverBase + "/api/backup/drives")
 	if err != nil {
 		return "[]"
 	}
@@ -260,7 +343,7 @@ func (a *App) GetBackupDrives() string {
 
 // GetBackupStatus returns the current backup job state as a JSON string.
 func (a *App) GetBackupStatus() string {
-	resp, err := http.Get(serverBase + "/api/backup/status")
+	resp, err := a.http.Get(serverBase + "/api/backup/status")
 	if err != nil {
 		return `{"status":"error","error":"server unreachable"}`
 	}
@@ -271,7 +354,7 @@ func (a *App) GetBackupStatus() string {
 
 // StartBackup triggers a Robocopy backup from media_folder to backup_dest.
 func (a *App) StartBackup() string {
-	resp, err := http.Post(serverBase+"/api/backup/start", "", nil)
+	resp, err := a.http.Post(serverBase+"/api/backup/start", "", nil)
 	if err != nil {
 		return fmt.Sprintf(`{"error":"%v"}`, err)
 	}

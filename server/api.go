@@ -188,11 +188,14 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 	// Tool path changes take effect on next server restart.
 	// MediaFolder change takes effect immediately for the next index run.
 	mux.HandleFunc("POST /api/settings", func(w http.ResponseWriter, r *http.Request) {
-		var s Settings
+		// Whatever the request leaves out stays as it is.
+		current := cfg.get()
+		s := current
 		if err := json.NewDecoder(r.Body).Decode(&s); err != nil {
 			http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
 			return
 		}
+		s.APIToken, s.IPhoneAppDir, s.NoTailscale = current.APIToken, current.IPhoneAppDir, current.NoTailscale
 		if s.MediaFolder == "" {
 			http.Error(w, "media_folder is required", http.StatusBadRequest)
 			return

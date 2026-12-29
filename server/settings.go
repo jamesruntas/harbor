@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"log"
 	"os"
+	"path/filepath"
 	"sync"
 )
 
@@ -16,6 +18,10 @@ type Settings struct {
 	BackupDest   string `json:"backup_dest"`
 	ToolsDir     string `json:"tools_dir"`
 	APIToken     string `json:"api_token"`
+
+	// Only changed by editing settings.json, never through the API.
+	IPhoneAppDir string `json:"iphone_app_dir,omitempty"` // the harborapp folder; Harbor then runs Expo
+	NoTailscale  bool   `json:"no_tailscale,omitempty"`   // home network only
 }
 
 // settingsStore wraps Settings with a mutex for concurrent API access.
@@ -28,16 +34,16 @@ type settingsStore struct {
 func newSettingsStore() *settingsStore {
 	p := appDataDir() + string(os.PathSeparator) + "settings.json"
 
-	defaults := Settings{
-		MediaFolder:  `C:\PhoneMedia`,
-		MoviesFolder: "",
-		ToolsDir:     "",
+	var defaults Settings
+	if home, err := os.UserHomeDir(); err == nil {
+		defaults.MediaFolder = filepath.Join(home, "Pictures", "Harbor")
 	}
 
 	raw, err := os.ReadFile(p)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			log.Printf("settings: read error: %v — using defaults", err)
+			// Starting with defaults would replace the user's folders and token.
+			log.Fatalf("settings: cannot read %s: %v", p, err)
 		}
 		// First run — generate a token and persist defaults immediately.
 		b := make([]byte, 16)
@@ -51,8 +57,11 @@ func newSettingsStore() *settingsStore {
 	}
 
 	s := defaults
+	raw = bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf")) // added by some Windows editors
 	if err := json.Unmarshal(raw, &s); err != nil {
-		log.Printf("settings: parse error: %v — using defaults", err)
+		log.Printf("settings: parse error: %v — using defaults, the old file is kept as settings.damaged.json", err)
+		os.WriteFile(filepath.Join(filepath.Dir(p), "settings.damaged.json"), raw, 0644)
+		s = defaults
 	}
 	log.Printf("settings: loaded from %s", p)
 
@@ -79,7 +88,12 @@ func (ss *settingsStore) set(s Settings) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(ss.path, raw, 0644); err != nil {
+	// Replaced in one step, so a crash cannot leave half a file.
+	tmp := ss.path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, ss.path); err != nil {
 		return err
 	}
 	ss.mu.Lock()

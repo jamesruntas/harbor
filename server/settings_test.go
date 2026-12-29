@@ -1,0 +1,47 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestSavingSettingsKeepsWhatWasNotSent(t *testing.T) {
+	store := &settingsStore{path: filepath.Join(t.TempDir(), "settings.json"), data: Settings{
+		MediaFolder: `D:\Photos`, BackupDest: `E:\Backup`, APIToken: "secret", IPhoneAppDir: `D:\app`, NoTailscale: true,
+	}}
+	mux := http.NewServeMux()
+	registerHandlers(mux, "", store, nil, nil, nil, nil, nil, newBroker(), &job{status: "idle"}, newBackupJob(t.TempDir()))
+
+	body := `{"media_folder":"D:\\New","api_token":"","iphone_app_dir":"D:\\other","no_tailscale":false}`
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("POST", "/api/settings", strings.NewReader(body)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+
+	want := Settings{MediaFolder: `D:\New`, BackupDest: `E:\Backup`, APIToken: "secret", IPhoneAppDir: `D:\app`, NoTailscale: true}
+	if got := store.get(); got != want {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestSettingsFileIsNeverLost(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
+	path := filepath.Join(appDataDir(), "settings.json")
+
+	os.WriteFile(path, []byte("\xef\xbb\xbf"+`{"media_folder":"D:\\Photos","api_token":"secret"}`), 0644)
+	if s := newSettingsStore().get(); s.MediaFolder != `D:\Photos` || s.APIToken != "secret" {
+		t.Errorf("a file saved by a Windows editor was not read: %+v", s)
+	}
+
+	os.WriteFile(path, []byte(`{"media_folder":"D:\\Pho`), 0644)
+	newSettingsStore()
+	kept, _ := os.ReadFile(filepath.Join(appDataDir(), "settings.damaged.json"))
+	if string(kept) != `{"media_folder":"D:\\Pho` {
+		t.Errorf("the damaged file was not kept: %q", kept)
+	}
+}

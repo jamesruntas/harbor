@@ -5,7 +5,7 @@ import {
   IndexFolder, GetIndexStatus, PickFolder,
   GetMovies, IndexMovies, GetMoviesStatus,
   StartTakeout, GetTakeoutStatus, ConfirmTakeout, CancelTakeout,
-  GetBackupDrives, GetBackupStatus, StartBackup, GetPairing,
+  GetBackupDrives, GetBackupStatus, StartBackup, GetPairing, GetPhoneApp,
 } from '../wailsjs/go/main/App'
 
 const MONTH_NAMES = [
@@ -138,6 +138,46 @@ function PairingCode() {
 
 // ── Settings modal ─────────────────────────────────────────────────────────────
 
+// ── Opening the iPhone app ────────────────────────────────────────────────────
+
+// Shown only on a PC that runs the app's code itself, for Expo Go.
+function PhoneAppCode() {
+  const [app, setApp] = useState(null) // { on, running, url, error }
+
+  useEffect(() => {
+    let timer
+    let closed = false
+    async function check() {
+      try {
+        const next = JSON.parse(await GetPhoneApp())
+        if (closed) return
+        setApp(next)
+      } catch {}
+      timer = setTimeout(check, 2000)
+    }
+    check()
+    return () => { closed = true; clearTimeout(timer) }
+  }, [])
+
+  if (!app?.on) return null
+  return (
+    <>
+      <label className="setting-label" style={{ marginTop: 16 }}>Open iPhone App</label>
+      {app.error ? <p className="setting-hint">Could not start the iPhone app. {app.error}</p>
+        : !app.running ? <p className="setting-hint">Starting…</p>
+        : (
+          <div className="pairing">
+            <QRCodeSVG value={app.url} size={168} level="M" marginSize={4} title="Code that opens the iPhone app" />
+            <div className="pairing-text">
+              <p>Point your iPhone's <strong>Camera</strong> here to open Harbor in Expo Go.</p>
+              <p>After the first time it is also in Expo Go's list of recent apps.</p>
+            </div>
+          </div>
+        )}
+    </>
+  )
+}
+
 function SettingsModal({ settings, onSave, onClose }) {
   const [mediaFolder, setMediaFolder] = useState(settings.media_folder || '')
   const [moviesFolder, setMoviesFolder] = useState(settings.movies_folder || '')
@@ -177,7 +217,6 @@ function SettingsModal({ settings, onSave, onClose }) {
         movies_folder: moviesFolder,
         backup_dest: backupDest,
         tools_dir: toolsDir,
-        api_token: token,
       }))
       const result = JSON.parse(raw)
       if (result.error) { setError(result.error); return }
@@ -201,7 +240,7 @@ function SettingsModal({ settings, onSave, onClose }) {
           <label className="setting-label">Phone Media Folder</label>
           <div className="setting-row">
             <input className="setting-input" value={mediaFolder}
-              onChange={e => setMediaFolder(e.target.value)} placeholder="C:\PhoneMedia" />
+              onChange={e => setMediaFolder(e.target.value)} placeholder="C:\Photos" />
             <button className="setting-pick" onClick={() => pick(setMediaFolder)}>Browse</button>
           </div>
 
@@ -238,6 +277,8 @@ function SettingsModal({ settings, onSave, onClose }) {
             <button className="setting-pick" onClick={() => pick(setToolsDir)}>Browse</button>
           </div>
           <p className="setting-hint">ExifTool and FFmpeg must be in this folder. Changes take effect on restart.</p>
+
+          <PhoneAppCode />
 
           <label className="setting-label" style={{ marginTop: 16 }}>Pair iPhone</label>
           <PairingCode />
@@ -766,7 +807,13 @@ export default function App() {
   }
 
   async function loadSettings() {
-    try { setSettings(JSON.parse(await GetSettings())) } catch {}
+    try {
+      const next = JSON.parse(await GetSettings())
+      if (next.error) throw new Error(next.error)
+      setSettings(next)
+    } catch {
+      setTimeout(loadSettings, 2000)
+    }
   }
 
   async function loadBackupStatus() {
@@ -778,6 +825,8 @@ export default function App() {
   useEffect(() => {
     const es = new EventSource('http://127.0.0.1:4242/api/events')
     let timer = null
+    // Photos added before this connection was made sent their event to nobody.
+    es.onopen = refreshLibrary
     es.onmessage = e => {
       if (e.data === 'backup-done') { loadBackupStatus(); setBacking(false) }
       else if (e.data !== 'movies-done') {
@@ -796,7 +845,7 @@ export default function App() {
   }
 
   async function handleIndex() {
-    const folder = settings?.media_folder || 'C:\\PhoneMedia'
+    const folder = settings.media_folder
     if (pollRef.current) clearInterval(pollRef.current)
     setIndexing(true)
     setIndexCount(0)
@@ -829,7 +878,7 @@ export default function App() {
     // SSE backup-done will call loadBackupStatus and set backing=false
   }
 
-  const mediaFolder = settings?.media_folder || 'C:\\PhoneMedia'
+  const mediaFolder = settings?.media_folder || 'Photos'
   const folderLabel = mediaFolder.split(/[\\/]/).pop() || mediaFolder
   const mediaStreamUrl = id => `http://127.0.0.1:4242/api/stream/${id}`
 
@@ -851,12 +900,12 @@ export default function App() {
                   {(backing || backupStatus?.status === 'running') ? 'Backing up…' : `Back Up Now`}
                 </button>
               ) : null}
-              <button className="index-btn" onClick={handleIndex} disabled={indexing}>
+              <button className="index-btn" onClick={handleIndex} disabled={indexing || !settings}>
                 {indexing ? `Indexing… ${indexCount} files` : `Index ${folderLabel}`}
               </button>
             </>
           )}
-          <button className="icon-btn" title="Settings" onClick={() => setShowSettings(true)}>⚙</button>
+          <button className="icon-btn" title="Settings" disabled={!settings} onClick={() => setShowSettings(true)}>⚙</button>
         </div>
       </header>
 
@@ -869,7 +918,7 @@ export default function App() {
         </button>
       </div>
 
-      {tab === 'media' && !settings?.backup_dest && (
+      {tab === 'media' && settings && !settings.backup_dest && (
         <div className="backup-warning-bar">
           Only 1 copy of your phone media — no backup destination set.{' '}
           <button className="backup-warning-link" onClick={() => setShowSettings(true)}>

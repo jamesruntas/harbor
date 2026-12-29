@@ -20,7 +20,7 @@ Deleted photos go to the Windows Recycle Bin.
 
 The API is described in [API.md](API.md).
 
-Everything Harbor stores itself (database, settings, thumbnails and `server.log`) is in `%APPDATA%\Harbor`.
+Everything Harbor stores itself (database, settings, thumbnails and `server.log`) is in `%APPDATA%\Harbor`, never in this folder. Your paths and token are in `settings.json` there.
 
 ## Build and run
 
@@ -43,7 +43,17 @@ cd ..
 wails dev      # or: wails build, then build\bin\harbor.exe
 ```
 
-Build the server first: the window looks for `server\server.exe` in the folder it is started from. Close Harbor before rebuilding, because Windows locks the running file.
+Build the server first: the window starts `server\server.exe` from this folder. Close Harbor before rebuilding, because Windows locks the running file.
+
+To start everything with one click, make a shortcut to `build\bin\harbor.exe` and add these to `settings.json` while Harbor is closed:
+
+```json
+"tools_dir": "C:\\path\\to\\tools",
+"iphone_app_dir": "C:\\path\\to\\harborapp",
+"no_tailscale": true
+```
+
+With `iphone_app_dir`, Harbor also runs Expo and shows a code in Settings that opens the app on the iPhone. Closing Harbor stops it all.
 
 ## Good to know when changing the code
 

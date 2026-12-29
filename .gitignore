@@ -4,12 +4,13 @@ node_modules
 frontend/dist
 server/thumbnails
 server/movie-thumbnails
-server/server.exe
 server/tools/
 build/windows/installer/tools/
 build/windows/installer/tmp/
 *.db
-/harbor.exe
 /installer/
 server/tsnet-state/
 .claude/settings.local.json
+*.exe
+settings*.json
+*.log

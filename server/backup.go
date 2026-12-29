@@ -9,7 +9,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // BackupState is persisted to backup_state.json across server restarts.
@@ -57,8 +60,16 @@ func (b *backupJob) start(src, dest string, broker *Broker) error {
 		// /E   = copy subdirs including empty  (NEVER /MIR — MIR deletes files not in src)
 		// /R:1 /W:1 = one retry, one-second wait between retries
 		// /NP /NDL /NFL = suppress per-file progress noise in the log
-		cmd := exec.Command("robocopy", src, dest, "/E", "/R:1", "/W:1", "/NP", "/NDL", "/NFL")
+		args := []string{src, dest, "/E", "/R:1", "/W:1", "/NP", "/NDL", "/NFL"}
+		// Closing Harbor's window ends everything it started, but a backup may finish.
+		cmd := exec.Command("robocopy", args...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_BREAKAWAY_FROM_JOB}
 		out, _ := cmd.CombinedOutput()
+		if cmd.Process == nil {
+			// Not allowed when something else than the window started the server.
+			cmd = exec.Command("robocopy", args...)
+			out, _ = cmd.CombinedOutput()
+		}
 		exitCode := 0
 		if cmd.ProcessState != nil {
 			exitCode = cmd.ProcessState.ExitCode()

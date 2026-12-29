@@ -263,7 +263,7 @@ for try await line in bytes.lines {
 **Response**
 ```json
 {
-  "media_folder": "C:\\PhoneMedia",
+  "media_folder": "C:\\Photos",
   "movies_folder": "D:\\Movies",
   "backup_dest": "E:\\Backup",
   "tools_dir": "",

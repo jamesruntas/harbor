@@ -118,9 +118,9 @@ func main() {
 	}()
 
 	// tsnet listener — remote access via Tailscale (no router config needed).
-	// Set HARBOR_NO_TSNET=1 in dev to skip this and avoid auth spam.
-	if os.Getenv("HARBOR_NO_TSNET") != "" {
-		log.Print("tsnet disabled (HARBOR_NO_TSNET set) — local only")
+	// Skipped with "no_tailscale" in settings.json, or HARBOR_NO_TSNET=1 in dev.
+	if s.NoTailscale || os.Getenv("HARBOR_NO_TSNET") != "" {
+		log.Print("tsnet disabled — local only")
 		select {} // block forever; local server goroutine keeps running
 	}
 

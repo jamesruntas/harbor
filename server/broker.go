@@ -50,9 +50,13 @@ func (b *Broker) ServeSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	// The page in Harbor's window comes from this address, and may not read the
+	// events without permission.
+	w.Header().Set("Access-Control-Allow-Origin", "http://wails.localhost")
 
 	ch := b.subscribe()
 	defer b.unsubscribe(ch)
+	w.(http.Flusher).Flush() // tells the listener that it is connected
 
 	for {
 		select {
