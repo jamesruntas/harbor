@@ -2,11 +2,6 @@ build/bin
 tools/
 node_modules
 frontend/dist
-server/thumbnails
-server/movie-thumbnails
-server/tools/
-build/windows/installer/tools/
-build/windows/installer/tmp/
 *.db
 /installer/
 server/tsnet-state/

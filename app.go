@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -361,18 +360,4 @@ func (a *App) StartBackup() string {
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	return string(b)
-}
-
-// jsonGet is a helper used by SaveSettings to detect error responses.
-func jsonGet(body []byte, key string) string {
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal(body, &m); err != nil {
-		return ""
-	}
-	if v, ok := m[key]; ok {
-		var s string
-		json.Unmarshal(v, &s)
-		return s
-	}
-	return ""
 }
