@@ -14,7 +14,7 @@ This repository holds the Windows app and its server. The iPhone app is in [harb
   <img src="portfolio/media/phone-show.jpg" width="19%" alt="iPhone: a show with its seasons">
 </p>
 
-**[Watch the one-minute demo](portfolio/media/harbor-demo.mp4)** (no sound). The pictures, clips and titles are generated, and the iPhone app is shown in a phone-sized browser view.
+The pictures and titles are generated, and the iPhone app is shown in a phone-sized browser view.
 
 ## What it does
 
@@ -74,8 +74,6 @@ The PC must be on, awake and running Harbor. New photos are still uploaded only 
 - **Tailscale as an app, not built in:** the built-in version reached the server, but not Expo, which the phone loads the app from. The Tailscale app covers both, and `server.exe` went from 26.1 to 9.4 MB.
 - **Light copies of videos:** most of my videos needed more than 10 Mbit/s and had their index at the end of the file, so they started slowly on the phone. Harbor makes a copy of about 3 Mbit/s with the index in front. One 78 MB video became 14 MB.
 - **Converting movies only as needed:** iPhones play neither MKV nor AVI. Harbor looks inside each file when it is opened, repackages it without losing quality if it can, and converts the rest while it plays.
-
-The full case study is a web page in [`portfolio`](portfolio). GitHub shows its code, so download the folder and open `index.html`.
 
 ## Build and run
 
