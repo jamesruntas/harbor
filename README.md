@@ -59,7 +59,7 @@ flowchart LR
 
 The API is described in [API.md](API.md).
 
-Everything Harbor stores itself (database, settings, thumbnails and `server.log`) is in `%APPDATA%\Harbor`, never in this folder. Your paths and token are in `settings.json` there.
+Everything Harbor stores itself (database, settings, thumbnails and `server.log`) is in `%APPDATA%\Harbor`, never in this folder. Your paths and token are in `settings.json` there. If that file has a mistake, Harbor says so and doesn't start, rather than replacing it.
 
 ## Away from home
 
@@ -77,30 +77,46 @@ The PC must be on, awake and running Harbor. New photos are still uploaded only 
 
 ## Build and run
 
-You need:
+There is no installer yet, so you build Harbor yourself on Windows 10 or 11.
 
-- Go 1.26.1 for the server. The window needs Go 1.23, because Wails 2 breaks on 1.25 and later. That is why there are two `go.mod` files.
-- Wails 2.11 and Node 22
-- TDM-GCC on `PATH`, for SQLite
-- A folder with `exiftool.exe` and a recent `ffmpeg.exe`
+**1. Install the programs**
+
+- [Go](https://go.dev/dl/), any version from 1.21. It downloads the exact versions that Harbor needs.
+- [Node.js](https://nodejs.org/en/download) 22 or newer
+- [TDM-GCC](https://jmeubank.github.io/tdm-gcc/), the C compiler for the database. Let its installer add it to `PATH`.
+- Wails 2.11, in PowerShell: `go install github.com/wailsapp/wails/v2/cmd/wails@v2.11.0`
+
+**2. Make a tools folder,** such as `C:\Tools`, with these three in it:
+
+- `exiftool.exe`: download the Windows version of [ExifTool](https://exiftool.org), unpack it and rename `exiftool(-k).exe`.
+- `exiftool_files`: the folder that comes with it. ExifTool doesn't run without it.
+- `ffmpeg.exe`: from the `bin` folder of a recent [FFmpeg build](https://www.gyan.dev/ffmpeg/builds/). The essentials build is enough.
+
+**3. Build,** in a new PowerShell window in this folder. The server comes first, because the window starts `server\server.exe`.
 
 ```powershell
-$env:HARBOR_TOOLS = "C:\path\to\tools"   # the folder with exiftool and ffmpeg
-
 cd server
-go test ./...
 go build -o server.exe .
-
 cd ..
-wails dev      # or: wails build, then build\bin\harbor.exe
+
+$env:GOTOOLCHAIN = "go1.24.5"   # Wails 2.11 has problems with newer versions
+wails build
+Remove-Item Env:GOTOOLCHAIN     # the server needs its own, newer version
 ```
 
-Build the server first: the window starts `server\server.exe` from this folder. Close Harbor before rebuilding, because Windows locks the running file.
+**4. Start** `build\bin\harbor.exe`. In Settings (⚙), choose your Tools Directory and save, then close Harbor and start it again. It remembers the folder. A red bar tells you if a tool is missing.
 
-To start everything with one click, make a shortcut to `build\bin\harbor.exe` and add these to `settings.json` while Harbor is closed:
+Photos go into `Pictures\Harbor`, which Harbor creates. You can choose another folder in Settings. New files in it appear by themselves.
+
+For one-click starting, make a shortcut to `harbor.exe`. Close Harbor before rebuilding, because Windows locks the running files.
+
+**Tests:** `go test ./...` in `server`. Set `HARBOR_TOOLS` to your tools folder first, or the tests that need the tools are skipped.
+
+### Starting the iPhone app too
+
+Close Harbor and add the folder of [harborapp](https://github.com/jamesruntas/harborapp) to `%APPDATA%\Harbor\settings.json`:
 
 ```json
-"tools_dir": "C:\\path\\to\\tools",
 "iphone_app_dir": "C:\\path\\to\\harborapp"
 ```
 
@@ -111,13 +127,15 @@ With `iphone_app_dir`, Harbor also runs Expo and shows a code in Settings that o
 - **HEIC:** iPhone photos are made of tiles. FFmpeg needs `[0:g:0]` to get the whole picture; `[0:v:0]` gives one corner. The Windows viewer can't show HEIC, so it uses `/api/preview`.
 - **Backup:** Robocopy runs with `/E`, never `/MIR`, which would delete from the backup, and with `/MIN:1`, so a photo that became empty never replaces its good copy. The window says "2 copies" only when this photo folder was backed up to this destination and nothing new came since. Exit codes 0 to 7 mean success.
 - **Video times:** cameras store them in UTC, unlike photos. Harbor turns them into the local time (`server\videodates.go`).
-- **Empty files** are left on disk but hidden until they have content.
+- **Empty files** are left on disk but hidden until they have content. Files that are gone are hidden too, and keep their albums in case they come back. A photo moved within the library is recognized by its name and time.
+- **Dates:** what the photo says comes first, then Google's date, then one in the file name (`dateFromName`).
+- **Numbers of photos** begin at the current time in a new library, because pictures are cached by number in three places.
 - **`server\cgo_windows.go`** strips the debug data that makes Windows refuse to run the server.
 - **`frontend\wailsjs`** is edited by hand when a method is added to `app.go`.
 - **Movies and TV** are sorted by name alone (`server\movienames.go`): `Show/Season 1/Show S01E02 Title.mkv`, `Movie (1999)/Movie.mkv`, and an `Extras` folder in either. Pictures named `cover` or `poster` next to them become covers.
 - **Playing on iPhone** (`server\playback.go`): MKVs with H.264 or HEVC are copied into an MP4 without losing quality. Other formats are converted while they play, on the graphics card if possible. Results are kept in `%APPDATA%\Harbor\playback`, up to 20 GB; the originals are never changed. To test with FFmpeg, set `HARBOR_TEST_FFMPEG` to `ffmpeg.exe`.
 - **Library videos on iPhone** (`server\lightvideos.go`): the phone plays light copies, kept in `%APPDATA%\Harbor\light-videos`. Harbor makes them in the background, newest first, on the graphics card. Expect roughly 1 GB per hour of video. Deleting the folder is safe; it fills again.
-- **Takeout** unpacks the whole export in `%TEMP%` first, so it needs that much free space.
+- **Takeout** unpacks the whole export in `%TEMP%` first, so it needs that much free space. Each photo's details are saved right after it is copied. Folder names in other languages were tested with made-up exports only.
 
 ## Not done yet
 

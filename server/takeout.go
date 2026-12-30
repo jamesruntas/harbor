@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -31,10 +32,33 @@ type takeoutJob struct {
 
 	confirmCh chan bool // preview gate: true=import, false=cancel
 	tempBase  string    // os.MkdirTemp root, removed on finish
+
+	marker     string // exists while photos are being copied
+	unfinished string // folder of an import that was cut short; empty if none
 }
 
-func newTakeoutJob() *takeoutJob {
-	return &takeoutJob{phase: "idle"}
+func newTakeoutJob(dataDir string) *takeoutJob {
+	t := &takeoutJob{phase: "idle", marker: filepath.Join(dataDir, "takeout-import.json")}
+	if raw, err := os.ReadFile(t.marker); err == nil {
+		json.Unmarshal(raw, &t.unfinished) //nolint — best effort
+	}
+	return t
+}
+
+// remember notes that an import from folder has begun to copy photos.
+func (t *takeoutJob) remember(folder string) {
+	raw, _ := json.Marshal(folder)
+	if err := os.WriteFile(t.marker, raw, 0644); err != nil {
+		log.Printf("takeout: %v", err)
+	}
+}
+
+// forget is for an import that has ended, or that the user does not want to continue.
+func (t *takeoutJob) forget() {
+	os.Remove(t.marker)
+	t.mu.Lock()
+	t.unfinished = ""
+	t.mu.Unlock()
 }
 
 func (t *takeoutJob) statusMap() map[string]any {
@@ -63,6 +87,7 @@ func (t *takeoutJob) statusMap() map[string]any {
 		"fav_count":    plan.favCount,
 		"detail_count": plan.detailCount,
 		"error":        t.errMsg,
+		"unfinished":   t.unfinished,
 	}
 }
 
@@ -70,10 +95,17 @@ func (t *takeoutJob) begin(
 	inputFolder, mediaFolder, exiftoolPath string,
 	db *sql.DB, thumb *Thumbnailer, broker *Broker,
 ) error {
+	// Before anything is unpacked, which can take an hour.
+	if !isFolder(mediaFolder) {
+		return fmt.Errorf("Your photo folder can't be opened: %s. Check it in Settings first.", mediaFolder)
+	}
+	if err := checkExiftool(exiftoolPath); err != nil {
+		return err
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.phase != "idle" && t.phase != "done" && t.phase != "error" {
-		return fmt.Errorf("import already in progress (phase: %s)", t.phase)
+		return errors.New("An import is already running.")
 	}
 	t.phase = "extracting"
 	t.message = "Starting…"
@@ -169,7 +201,7 @@ func (t *takeoutJob) run(
 		return
 	}
 	if len(zips) == 0 {
-		t.fail("no ZIP files found in the selected folder")
+		t.fail(noZips(inputFolder))
 		return
 	}
 	for i, z := range zips {
@@ -219,9 +251,21 @@ func (t *takeoutJob) run(
 		return
 	}
 	defer et.Close()
-	removeEmptyFiles(db) // so a filled file is indexed as new
+	t.remember(inputFolder)
+	checkFiles(db, mediaFolder) // so a filled file is indexed as new
 
-	added, filled := 0, 0
+	added, filled, unsaved := 0, 0, 0
+	save := func(path string, d *photoDetails) {
+		err := saveDetails(db, path, d)
+		if errors.Is(err, sql.ErrNoRows) { // on disk, but not in the library yet
+			indexFile(path, et, db, thumb)
+			err = saveDetails(db, path, d)
+		}
+		if err != nil {
+			log.Printf("takeout: cannot save the details of %s: %v", filepath.Base(path), err)
+			unsaved++
+		}
+	}
 	for i, f := range plan.files {
 		t.step(i+1, len(plan.files), fmt.Sprintf("Importing %d of %d…", i+1, len(plan.files)))
 		dest, err := placeFile(f, mediaFolder)
@@ -239,27 +283,18 @@ func (t *takeoutJob) run(
 			added++
 		}
 		indexFile(dest, et, db, thumb)
+		// At once, so that closing Harbor now leaves no photo without its details.
 		if d := plan.details[f.src]; d != nil {
-			plan.details[dest] = d
-			delete(plan.details, f.src)
+			save(dest, d)
 		}
 	}
 	for _, f := range plan.files {
-		delete(plan.details, f.src) // could not be copied
+		delete(plan.details, f.src) // saved, or could not be copied
 	}
 
 	t.set("importing", "Saving dates, albums, favourites and locations…")
-	unsaved := 0
 	for path, d := range plan.details {
-		err := saveDetails(db, path, d)
-		if errors.Is(err, sql.ErrNoRows) { // on disk, but not in the library yet
-			indexFile(path, et, db, thumb)
-			err = saveDetails(db, path, d)
-		}
-		if err != nil {
-			log.Printf("takeout: cannot save the details of %s: %v", filepath.Base(path), err)
-			unsaved++
-		}
+		save(path, d)
 	}
 	t.mu.Lock()
 	t.unsaved = unsaved
@@ -268,8 +303,24 @@ func (t *takeoutJob) run(
 	message := fmt.Sprintf("%d photos and videos added, %d empty files filled in.", added, filled)
 	log.Printf("takeout: finished: %s %d failed, %d without their details", message, len(t.failed), unsaved)
 	t.cleanup()
+	t.forget()
 	t.set("done", message)
 	broker.publish("index-done")
+}
+
+// noZips explains what is wrong with a folder that has no ZIP files.
+func noZips(folder string) string {
+	unpacked := false
+	entries, _ := os.ReadDir(folder)
+	for _, e := range entries {
+		name := strings.ToLower(e.Name())
+		unpacked = unpacked || e.IsDir() && (name == "takeout" || strings.HasPrefix(name, "takeout-") || strings.HasPrefix(name, "google "))
+	}
+	unpacked = unpacked || strings.EqualFold(filepath.Base(folder), "Takeout")
+	if unpacked {
+		return "This export is already unpacked. Harbor needs the ZIP files as Google sent them: choose the folder they are in."
+	}
+	return "There are no ZIP files in this folder. Choose the folder with the ZIP files from Google, and leave them packed."
 }
 
 // findZips returns all .zip files in dir (non-recursive).

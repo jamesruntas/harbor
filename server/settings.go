@@ -5,9 +5,13 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 )
 
@@ -31,8 +35,10 @@ type settingsStore struct {
 }
 
 func newSettingsStore() *settingsStore {
-	p := appDataDir() + string(os.PathSeparator) + "settings.json"
+	return openSettings(filepath.Join(appDataDir(), "settings.json"))
+}
 
+func openSettings(p string) *settingsStore {
 	var defaults Settings
 	if home, err := os.UserHomeDir(); err == nil {
 		defaults.MediaFolder = filepath.Join(home, "Pictures", "Harbor")
@@ -42,7 +48,7 @@ func newSettingsStore() *settingsStore {
 	if err != nil {
 		if !os.IsNotExist(err) {
 			// Starting with defaults would replace the user's folders and token.
-			log.Fatalf("settings: cannot read %s: %v", p, err)
+			failStart("%s can't be read: %v", p, err)
 		}
 		// First run — generate a token and persist defaults immediately.
 		b := make([]byte, 16)
@@ -55,12 +61,9 @@ func newSettingsStore() *settingsStore {
 		return store
 	}
 
-	s := defaults
-	raw = bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf")) // added by some Windows editors
-	if err := json.Unmarshal(raw, &s); err != nil {
-		log.Printf("settings: parse error: %v — using defaults, the old file is kept as settings.damaged.json", err)
-		os.WriteFile(filepath.Join(filepath.Dir(p), "settings.damaged.json"), raw, 0644)
-		s = defaults
+	s, err := parseSettings(raw, defaults)
+	if err != nil {
+		failStart("There is a mistake in %s: %v. Correct it and start Harbor again. Nothing in the file was changed.", p, err)
 	}
 	log.Printf("settings: loaded from %s", p)
 
@@ -74,6 +77,137 @@ func newSettingsStore() *settingsStore {
 		}
 	}
 	return store
+}
+
+// parseSettings reads settings.json. Paths typed by hand often have single backslashes,
+// which JSON reads as something else or not at all; those are understood too.
+func parseSettings(raw []byte, defaults Settings) (Settings, error) {
+	raw = bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf")) // added by some Windows editors
+	s := defaults
+	err := json.Unmarshal(raw, &s)
+	if err == nil && !s.garbled() {
+		return s, nil
+	}
+	repaired := defaults
+	if json.Unmarshal(doubleBackslashes(raw), &repaired) == nil && !repaired.garbled() {
+		log.Print("settings: read paths with single backslashes")
+		return repaired, nil
+	}
+	var syntax *json.SyntaxError
+	if errors.As(err, &syntax) {
+		line := 1 + bytes.Count(raw[:min(int(syntax.Offset), len(raw))], []byte("\n"))
+		return s, fmt.Errorf("line %d, %v", line, err)
+	}
+	if err == nil {
+		err = errors.New("a path has a single backslash where there should be two")
+	}
+	return s, err
+}
+
+// garbled reports whether a path has control characters: "C:\tools" with one backslash
+// is read as C:, a tab, and ools.
+func (s Settings) garbled() bool {
+	return strings.ContainsFunc(s.MediaFolder+s.MoviesFolder+s.BackupDest+s.ToolsDir+s.IPhoneAppDir, func(r rune) bool { return r < ' ' })
+}
+
+var (
+	jsonUnicode = regexp.MustCompile(`^\\u[0-9a-fA-F]{4}`)
+	jsonEnd     = regexp.MustCompile(`^\\"\s*[,}\r\n]`)
+)
+
+// doubleBackslashes doubles the backslashes that stand alone in JSON text.
+func doubleBackslashes(raw []byte) []byte {
+	var out []byte
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' || jsonUnicode.Match(raw[i:]) {
+			out = append(out, raw[i])
+			continue
+		}
+		if i+1 < len(raw) && raw[i+1] == '\\' {
+			out = append(out, '\\', '\\')
+			if i > 0 && raw[i-1] == '"' && i+2 < len(raw) && raw[i+2] != '\\' {
+				out = append(out, '\\', '\\') // a network path: \\server\share
+			}
+			i++
+			continue
+		}
+		if i+1 < len(raw) && raw[i+1] == '"' && !jsonEnd.Match(raw[i:]) {
+			out = append(out, '\\')
+			continue
+		}
+		out = append(out, '\\', '\\')
+	}
+	return out
+}
+
+// cleanFolder turns what the user typed into a plain path. "Copy as path" in Windows
+// adds quotes.
+func cleanFolder(path string) string {
+	path = strings.Trim(path, " \t\r\n\"")
+	if path == "" {
+		return ""
+	}
+	if len(path) == 2 && path[1] == ':' {
+		path += `\`
+	}
+	return filepath.Clean(path)
+}
+
+// checkFolders tidies the folders in next and explains what is wrong with a changed one.
+// The others stay as they are, because their drive may just be unplugged.
+func checkFolders(current Settings, next *Settings) error {
+	for _, f := range []struct {
+		old   string
+		path  *string
+		check func(path string) error
+	}{
+		{current.MediaFolder, &next.MediaFolder, func(p string) error {
+			if p == "" {
+				return errors.New("Choose a folder for your photos.")
+			}
+			return folderExists(p)
+		}},
+		{current.MoviesFolder, &next.MoviesFolder, folderExists},
+		{current.BackupDest, &next.BackupDest, func(p string) error {
+			// The backup makes the folder itself, but not the drive.
+			if root := filepath.VolumeName(p) + `\`; p != "" && !isFolder(root) {
+				return fmt.Errorf("The drive for the backup is not there: %s", root)
+			}
+			return nil
+		}},
+		{current.ToolsDir, &next.ToolsDir, func(p string) error {
+			for _, name := range []string{"exiftool.exe", "ffmpeg.exe"} {
+				if p != "" && !isFile(filepath.Join(p, name)) {
+					return fmt.Errorf("There is no %s in %s", name, p)
+				}
+			}
+			return nil
+		}},
+	} {
+		if *f.path == f.old && f.old != "" {
+			continue
+		}
+		clean := cleanFolder(*f.path)
+		if f.old != "" && strings.EqualFold(clean, cleanFolder(f.old)) {
+			*f.path = f.old // the library knows its photos by this spelling
+			continue
+		}
+		if clean != "" && !filepath.IsAbs(clean) {
+			return fmt.Errorf(`Enter the whole path, such as D:\Photos, instead of %s`, clean)
+		}
+		if err := f.check(clean); err != nil {
+			return err
+		}
+		*f.path = clean
+	}
+	return nil
+}
+
+func folderExists(path string) error {
+	if path != "" && !isFolder(path) {
+		return fmt.Errorf("This folder does not exist: %s", path)
+	}
+	return nil
 }
 
 func (ss *settingsStore) get() Settings {

@@ -24,7 +24,7 @@ func TestRemoveEmptyFilesKeepsRealAndMissingFiles(t *testing.T) {
 		}
 	}
 
-	removeEmptyFiles(db)
+	checkFiles(db, "")
 
 	for path, want := range map[string]int{empty: 0, full: 1, missing: 1} {
 		var got int

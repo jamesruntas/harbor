@@ -1,10 +1,10 @@
 import { Fragment, useState, useEffect, useRef, useCallback } from 'react'
 import { QRCodeSVG } from 'qrcode.react'
 import {
-  CallServer, GetMonths, GetSettings,
-  IndexFolder, GetIndexStatus, PickFolder,
-  GetMovies, IndexMovies, GetMoviesStatus,
-  StartTakeout, GetTakeoutStatus, ConfirmTakeout, CancelTakeout,
+  CallServer, GetStartProblem, GetMonths, GetSettings,
+  GetIndexStatus, PickFolder,
+  GetMovies, GetMoviesStatus,
+  GetTakeoutStatus, ConfirmTakeout, CancelTakeout,
   GetBackupDrives, GetBackupStatus, GetPairing, GetPhoneApp,
 } from '../wailsjs/go/main/App'
 
@@ -69,10 +69,10 @@ async function call(method, path, body) {
 const PAGE_SIZE = 100 // fixed by the server
 
 // What the library shows: everything, a year or month, the favorites, or one album.
-const EVERYTHING = { year: 0, month: 0, favorite: false, album: 0 }
+const EVERYTHING = { year: 0, month: 0, favorite: false, album: 0, undated: false }
 
-const mediaPage = ({ year, month, favorite, album }, offset) =>
-  call('GET', `/api/media?year=${year}&month=${month}&offset=${offset}${favorite ? '&favorite=1' : ''}${album ? `&album=${album}` : ''}`)
+const mediaPage = ({ year, month, favorite, album, undated }, offset) =>
+  call('GET', `/api/media?year=${year}&month=${month}&offset=${offset}${favorite ? '&favorite=1' : ''}${album ? `&album=${album}` : ''}${undated ? '&undated=1' : ''}`)
 
 // Thumbnails are cached forever by URL. Bump the version when the server changes
 // how they are made (v2: whole HEIC picture instead of one tile).
@@ -193,8 +193,25 @@ function ViewerActions({ item, albums, onFavorite, onAlbumsChanged }) {
 
 // ── Lightbox ──────────────────────────────────────────────────────────────────
 
+const UNPLAYABLE = {
+  ok: "Harbor can't play this kind of video on the PC yet. The file itself is complete, and other players can open it.",
+  damaged: 'This file is incomplete or damaged. It may not have finished downloading or copying. Get it again if you can.',
+  missing: 'This file is no longer there. Its drive may be disconnected, or it was moved or deleted.',
+  unknown: "Harbor can't play this video.",
+}
+
 function Lightbox({ item, items, streamUrl, onClose, onPrev, onNext, actions }) {
-  const [failedId, setFailedId] = useState(null) // video this PC cannot play
+  const [failed, setFailed] = useState(null) // video this PC cannot play: { id, state }
+
+  // Finds out whether the file or only its format is the reason.
+  async function explain(id) {
+    setFailed({ id, state: null })
+    let state = 'unknown'
+    try {
+      state = (await call('GET', forceVideo ? `/api/movies/state/${id}` : `/api/media/${id}/state`)).state
+    } catch {}
+    setFailed(f => (f?.id === id ? { id, state } : f))
+  }
 
   useEffect(() => {
     function onKey(e) {
@@ -220,10 +237,10 @@ function Lightbox({ item, items, streamUrl, onClose, onPrev, onNext, actions }) 
         <button className="lb-nav lb-next" onClick={e => { e.stopPropagation(); onNext() }}>›</button>
       )}
       <div className="lb-content" onClick={e => e.stopPropagation()}>
-        {failedId === item.id ? (
-          <p className="lb-unplayable">Harbor can't play this video format yet. The file itself is safe in your library.</p>
+        {failed?.id === item.id ? (
+          <p className="lb-unplayable">{UNPLAYABLE[failed.state] || 'Checking the file…'}</p>
         ) : (forceVideo || isVideo(item.filename)) ? (
-          <video key={item.id} className="lb-media" controls autoPlay src={streamUrl(item.id)} onError={() => setFailedId(item.id)} />
+          <video key={item.id} className="lb-media" controls autoPlay src={streamUrl(item.id)} onError={() => explain(item.id)} />
         ) : (
           <img key={item.id} className="lb-media" src={isAnimated(item.filename) ? streamUrl(item.id) : previewUrl(item.id)} alt={item.filename} />
         )}
@@ -315,7 +332,7 @@ function BackupBar({ settings, status, error, onSettings }) {
 // ── Opening the iPhone app ────────────────────────────────────────────────────
 
 // Shown only on a PC that runs the app's code itself, for Expo Go.
-function PhoneAppCode() {
+function PhoneAppCode({ onShown }) {
   const [app, setApp] = useState(null) // { on, running, url, remote_url, error }
   const [remote, setRemote] = useState(true)
 
@@ -327,6 +344,7 @@ function PhoneAppCode() {
         const next = JSON.parse(await GetPhoneApp())
         if (closed) return
         setApp(next)
+        onShown(!!next.on)
       } catch {}
       timer = setTimeout(check, 2000)
     }
@@ -338,7 +356,7 @@ function PhoneAppCode() {
   const anywhere = remote && !!app.remote_url
   return (
     <>
-      <label className="setting-label" style={{ marginTop: 16 }}>Open iPhone App</label>
+      <label className="setting-label" style={{ marginTop: 16 }}>Step 1: Open the iPhone App</label>
       {app.error ? <p className="setting-hint">Could not start the iPhone app. {app.error}</p>
         : !app.running ? <p className="setting-hint">Starting…</p>
         : (
@@ -372,6 +390,7 @@ function SettingsModal({ settings, onSave, onClose }) {
   const [saving, setSaving]           = useState(false)
   const [error, setError]             = useState(null)
   const [copied, setCopied]           = useState(false)
+  const [phoneApp, setPhoneApp]       = useState(false) // this PC also opens the app
   const token = settings.api_token || ''
 
   useEffect(() => {
@@ -393,14 +412,13 @@ function SettingsModal({ settings, onSave, onClose }) {
   }
 
   async function handleSave() {
-    if (!mediaFolder.trim()) { setError('Media folder is required.'); return }
     setSaving(true)
     setError(null)
     try {
       onSave(await call('POST', '/api/settings', {
         media_folder: mediaFolder,
         movies_folder: moviesFolder,
-        backup_dest: backupDest.trim(),
+        backup_dest: backupDest,
         tools_dir: toolsDir,
       }))
     } catch (e) {
@@ -455,14 +473,15 @@ function SettingsModal({ settings, onSave, onClose }) {
           <div className="setting-row">
             <input className="setting-input" value={toolsDir}
               onChange={e => setToolsDir(e.target.value)}
-              placeholder="Leave blank to use tools\ next to server.exe" />
+              placeholder="C:\Tools" />
             <button className="setting-pick" onClick={() => pick(setToolsDir)}>Browse</button>
           </div>
-          <p className="setting-hint">ExifTool and FFmpeg must be in this folder. Changes take effect on restart.</p>
+          <p className="setting-hint">The folder with exiftool.exe, its exiftool_files folder, and ffmpeg.exe. Close Harbor and start it again after changing it.</p>
 
-          <PhoneAppCode />
+          <PhoneAppCode onShown={setPhoneApp} />
 
-          <label className="setting-label" style={{ marginTop: 16 }}>Pair iPhone</label>
+          <label className="setting-label" style={{ marginTop: 16 }}>{phoneApp ? 'Step 2: Pair the App with This PC' : 'Pair iPhone'}</label>
+          {phoneApp && <p className="setting-hint">Once is enough. Do this in the app, after step 1 has opened it.</p>}
           <PairingCode />
 
           <label className="setting-label" style={{ marginTop: 16 }}>Remote Access Token</label>
@@ -487,7 +506,7 @@ function SettingsModal({ settings, onSave, onClose }) {
 
 // ── Sidebar ────────────────────────────────────────────────────────────────────
 
-function Sidebar({ months, albums, filter, onFilter, onCreateAlbum }) {
+function Sidebar({ months, counts, albums, filter, onFilter, onCreateAlbum }) {
   const years = []
   const byYear = {}
   for (const b of months) {
@@ -497,9 +516,8 @@ function Sidebar({ months, albums, filter, onFilter, onCreateAlbum }) {
 
   const [collapsed, setCollapsed] = useState({})
   const toggle = year => setCollapsed(c => ({ ...c, [year]: !c[year] }))
-  const totalCount = months.reduce((s, b) => s + b.count, 0)
   const [naming, setNaming] = useState(false)
-  const everything = !filter.year && !filter.favorite && !filter.album
+  const everything = !filter.year && !filter.favorite && !filter.album && !filter.undated
 
   return (
     <nav className="sidebar">
@@ -508,7 +526,7 @@ function Sidebar({ months, albums, filter, onFilter, onCreateAlbum }) {
         onClick={() => onFilter(EVERYTHING)}
       >
         All Photos
-        <span className="sidebar-count">{totalCount}</span>
+        <span className="sidebar-count">{counts?.total}</span>
       </button>
       <button
         className={`sidebar-all ${filter.favorite ? 'active' : ''}`}
@@ -564,6 +582,16 @@ function Sidebar({ months, albums, filter, onFilter, onCreateAlbum }) {
           </div>
         )
       })}
+      {counts?.undated > 0 && (
+        <button
+          className={`sidebar-year ${filter.undated ? 'active' : ''}`}
+          title="Photos and videos that don't say when they were taken"
+          onClick={() => onFilter({ ...EVERYTHING, undated: true })}
+        >
+          No Date
+          <span className="sidebar-count">{counts.undated}</span>
+        </button>
+      )}
     </nav>
   )
 }
@@ -621,15 +649,20 @@ function TakeoutReport({ status }) {
 
 function TakeoutModal({ onClose }) {
   const [status, setStatus] = useState(null)
+  const [unfinished, setUnfinished] = useState('') // folder of an import that was cut short
   const pollRef = useRef(null)
 
   async function pickAndStart() {
     const folder = await PickFolder()
     if (!folder) return
 
-    const raw = await StartTakeout(folder)
-    const res = JSON.parse(raw)
-    if (res.error) { setStatus({ phase: 'error', error: res.error }); return }
+    await start(folder)
+  }
+
+  async function start(folder) {
+    try {
+      await call('POST', '/api/takeout/start', { folder })
+    } catch (e) { setStatus({ phase: 'error', error: e.message }); return }
     startPolling()
   }
 
@@ -651,7 +684,8 @@ function TakeoutModal({ onClose }) {
     let open = true
     GetTakeoutStatus().then(raw => {
       const s = JSON.parse(raw)
-      if (!open || pollRef.current || ['idle', 'done', 'error'].includes(s.phase)) return
+      if (!open || pollRef.current) return
+      if (['idle', 'done', 'error'].includes(s.phase)) { setUnfinished(s.unfinished || ''); return }
       setStatus(s)
       startPolling()
     })
@@ -664,6 +698,13 @@ function TakeoutModal({ onClose }) {
   async function handleConfirm() {
     await ConfirmTakeout()
     startPolling()
+  }
+
+  async function dropUnfinished() {
+    try {
+      await call('DELETE', '/api/takeout/unfinished')
+      setUnfinished('')
+    } catch (e) { setStatus({ phase: 'error', error: e.message }) }
   }
 
   async function handleCancel() {
@@ -695,7 +736,16 @@ function TakeoutModal({ onClose }) {
                 Harbor compares every photo with your library, then shows you
                 what it found before it adds anything.
               </p>
-              <button className="index-btn" style={{ marginTop: 16 }} onClick={pickAndStart}>
+              <p className="takeout-desc">Leave the ZIP files packed, as Google sent them.</p>
+              {unfinished && (
+                <div className="takeout-warning">
+                  <strong>Your last import was not finished</strong>
+                  <p>Harbor was closed while it copied photos from {unfinished}. Continue to add the rest. Nothing is copied twice.</p>
+                  <button className="index-btn" style={{ marginTop: 10 }} onClick={() => start(unfinished)}>Continue Import</button>{' '}
+                  <button className="index-btn secondary" onClick={dropUnfinished}>Don't Continue</button>
+                </div>
+              )}
+              <button className={`index-btn ${unfinished ? 'secondary' : ''}`} style={{ marginTop: 16 }} onClick={pickAndStart}>
                 Select Takeout Folder
               </button>
             </div>
@@ -764,7 +814,10 @@ function TakeoutModal({ onClose }) {
 
           {/* Error */}
           {phase === 'error' && (
-            <p className="setting-error">{status.error}</p>
+            <>
+              <p className="setting-error">{status.error}</p>
+              <button className="index-btn" style={{ marginTop: 16 }} onClick={pickAndStart}>Select Another Folder</button>
+            </>
           )}
 
         </div>
@@ -788,6 +841,35 @@ function TakeoutModal({ onClose }) {
   )
 }
 
+// ── Notices ───────────────────────────────────────────────────────────────────
+
+// Something the user should know, below the tabs.
+function Notice({ children, plain, onClose }) {
+  return (
+    <div className={plain ? 'notice' : 'notice problem'} role={plain ? 'status' : 'alert'}>
+      <span>{children}</span>
+      {onClose && <button className="notice-close" aria-label="Close" onClick={onClose}>✕</button>}
+    </div>
+  )
+}
+
+// What an index run found, in one or two sentences.
+function indexSummary({ indexed, left }) {
+  const files = (n, one, many) => `${n.toLocaleString()} ${n === 1 ? one : many}`
+  const unsupported = Object.entries(left?.unsupported || {})
+  const parts = [
+    left?.empty > 0 && files(left.empty, 'empty file', 'empty files'),
+    unsupported.length > 0 && `${files(unsupported.reduce((sum, [, n]) => sum + n, 0), 'file', 'files')} Harbor can't show yet (${unsupported.map(([ext]) => ext).join(', ')})`,
+    left?.failed > 0 && files(left.failed, 'file that could not be read', 'files that could not be read'),
+  ].filter(Boolean)
+  const folders = left?.folders || []
+  return [
+    indexed > 0 ? `${files(indexed, 'photo or video', 'photos and videos')} added.` : 'No new photos.',
+    parts.length > 0 && `Left out: ${parts.join(', ')}.`,
+    folders.length > 0 && `Windows doesn't let Harbor open ${folders.length === 1 ? folders[0] : `${folders.length} folders, such as ${folders[0]}`}.`,
+  ].filter(Boolean).join(' ')
+}
+
 // ── Movies Tab ─────────────────────────────────────────────────────────────────
 
 function MoviesTab({ settings, onOpenSettings }) {
@@ -798,6 +880,7 @@ function MoviesTab({ settings, onOpenSettings }) {
   const [indexing, setIndexing]     = useState(false)
   const [indexCount, setIndexCount] = useState(0)
   const [selected, setSelected]     = useState(null)
+  const [problem, setProblem]       = useState(null)
   const pollRef = useRef(null)
 
   const hasFolder = !!settings?.movies_folder
@@ -837,7 +920,14 @@ function MoviesTab({ settings, onOpenSettings }) {
     if (pollRef.current) clearInterval(pollRef.current)
     setIndexing(true)
     setIndexCount(0)
-    await IndexMovies()
+    setProblem(null)
+    try {
+      await call('POST', '/api/movies/index')
+    } catch (e) {
+      setProblem(e.message)
+      setIndexing(false)
+      return
+    }
 
     pollRef.current = setInterval(async () => {
       const raw = await GetMoviesStatus()
@@ -847,6 +937,7 @@ function MoviesTab({ settings, onOpenSettings }) {
         clearInterval(pollRef.current)
         pollRef.current = null
         setIndexing(false)
+        if (s.status === 'error') setProblem(s.error)
         loadMovies()
       }
     }, 1000)
@@ -887,6 +978,7 @@ function MoviesTab({ settings, onOpenSettings }) {
         </button>
       </div>
 
+      {problem && <Notice onClose={() => setProblem(null)}>{problem}</Notice>}
       {loading && <p className="status">Loading…</p>}
       {!loading && movies.length === 0 && (
         <div className="empty-state">
@@ -955,6 +1047,10 @@ export default function App() {
   const [error, setError]           = useState(null)
   const [selected, setSelected]     = useState(null)
   const [months, setMonths]         = useState([])
+  const [counts, setCounts]         = useState(null) // { total, undated }
+  const [startProblem, setStartProblem] = useState('') // why the server is not running
+  const [problems, setProblems]     = useState([]) // what keeps it from working fully
+  const [result, setResult]         = useState(null) // of the last index run: { text, failed }
   const [filter, setFilter]         = useState(EVERYTHING)
   const [albums, setAlbums]         = useState([])
   const [settings, setSettings]     = useState(null)
@@ -996,7 +1092,7 @@ export default function App() {
       if (retries > 0) setTimeout(() => {
         if (request === requestRef.current) loadMedia(count, retries - 1)
       }, 1000)
-      else { setError('Could not reach server.'); setLoading(false) }
+      else { setError("Harbor's server does not answer. Close Harbor and start it again. If that doesn't help, %APPDATA%\\Harbor\\server.log says why."); setLoading(false) }
     }
   }
 
@@ -1038,6 +1134,11 @@ export default function App() {
 
   async function loadMonths() {
     try { setMonths(JSON.parse(await GetMonths())) } catch {}
+    try { setCounts(await call('GET', '/api/counts')) } catch {}
+  }
+
+  async function loadProblems() {
+    try { setProblems((await call('GET', '/api/problems')).problems) } catch {}
   }
 
   async function loadSettings() {
@@ -1054,15 +1155,20 @@ export default function App() {
     try { setBackupStatus(JSON.parse(await GetBackupStatus())) } catch {}
   }
 
-  useEffect(() => { loadMedia(); loadMonths(); loadAlbums(); loadSettings(); loadBackupStatus() }, [])
+  useEffect(() => {
+    loadMedia(); loadMonths(); loadAlbums(); loadSettings(); loadBackupStatus(); loadProblems()
+    GetStartProblem().then(setStartProblem)
+    GetTakeoutStatus().then(raw => { if (JSON.parse(raw).unfinished) setShowTakeout(true) }).catch(() => {})
+  }, [])
 
   useEffect(() => {
     const es = new EventSource('http://127.0.0.1:4242/api/events')
     let timer = null
     // Photos added before this connection was made sent their event to nobody.
-    es.onopen = refreshLibrary
+    es.onopen = () => { refreshLibrary(); loadProblems() }
     es.onmessage = e => {
       if (e.data === 'backup-done') { loadBackupStatus(); setBacking(false) }
+      else if (e.data === 'problems') loadProblems()
       else if (e.data !== 'movies-done') {
         // A phone sync sends one event per file; refresh at most twice a second.
         if (!timer) timer = setTimeout(() => { timer = null; refreshLibrary() }, 500)
@@ -1079,11 +1185,17 @@ export default function App() {
   }
 
   async function handleIndex() {
-    const folder = settings.media_folder
     if (pollRef.current) clearInterval(pollRef.current)
     setIndexing(true)
     setIndexCount(0)
-    await IndexFolder(folder)
+    setResult(null)
+    try {
+      await call('POST', '/api/index')
+    } catch (e) {
+      setResult({ text: e.message, failed: true })
+      setIndexing(false)
+      return
+    }
 
     pollRef.current = setInterval(async () => {
       const raw = await GetIndexStatus()
@@ -1093,7 +1205,9 @@ export default function App() {
         clearInterval(pollRef.current)
         pollRef.current = null
         setIndexing(false)
+        setResult(s.status === 'error' ? { text: s.error, failed: true } : { text: indexSummary(s) })
         refreshLibrary()
+        loadProblems()
       }
     }, 1000)
   }
@@ -1119,9 +1233,16 @@ export default function App() {
   }
 
   const openAlbum = albums.find(a => a.id === filter.album)
-  const mediaFolder = settings?.media_folder || 'Photos'
-  const folderLabel = mediaFolder.split(/[\\/]/).pop() || mediaFolder
   const mediaStreamUrl = id => `http://127.0.0.1:4242/api/stream/${id}`
+
+  if (startProblem) return (
+    <div className="app">
+      <div className="empty-state start-problem" role="alert">
+        <p className="empty-title">Harbor could not start</p>
+        <p className="empty-sub">{startProblem}</p>
+      </div>
+    </div>
+  )
 
   return (
     <div className="app">
@@ -1142,7 +1263,7 @@ export default function App() {
                 </button>
               ) : null}
               <button className="index-btn" onClick={handleIndex} disabled={indexing || !settings}>
-                {indexing ? `Indexing… ${indexCount} files` : `Index ${folderLabel}`}
+                {indexing ? `Searching… ${indexCount} new` : 'Find New Photos'}
               </button>
             </>
           )}
@@ -1159,13 +1280,15 @@ export default function App() {
         </button>
       </div>
 
-      {tab === 'media' && settings && (
+      {problems.map(p => <Notice key={p}>{p}</Notice>)}
+      {tab === 'media' && result && <Notice plain={!result.failed} onClose={() => setResult(null)}>{result.text}</Notice>}
+      {tab === 'media' && settings && counts?.total > 0 && (
         <BackupBar settings={settings} status={backupStatus} error={backupError} onSettings={() => setShowSettings(true)} />
       )}
 
       <div className="body">
-        {tab === 'media' && months.length > 0 && (
-          <Sidebar months={months} albums={albums} filter={filter} onFilter={handleFilter} onCreateAlbum={createAlbum} />
+        {tab === 'media' && (
+          <Sidebar months={months} counts={counts} albums={albums} filter={filter} onFilter={handleFilter} onCreateAlbum={createAlbum} />
         )}
 
         {tab === 'media' && (
@@ -1180,7 +1303,9 @@ export default function App() {
               <p className="status">
                 {filter.favorite ? 'No favorites yet. Open a photo and click the heart.'
                   : filter.album ? 'This album is empty. Open a photo and click Albums to add it.'
-                  : 'No photos found. Click Index to scan your library.'}
+                  : filter.undated ? 'Every photo has a date.'
+                  : counts?.total > 0 ? 'Nothing here.'
+                  : `No photos yet. Copy some into ${settings?.media_folder || 'your photo folder'}, or choose another folder in Settings.`}
               </p>
             )}
             {!loading && !error && items.length > 0 && (
@@ -1242,11 +1367,10 @@ export default function App() {
         <TakeoutModal onClose={() => setShowTakeout(false)} />
       )}
 
-
       {showSettings && settings && (
         <SettingsModal
           settings={settings}
-          onSave={s => { setSettings(s); setShowSettings(false); setBackupError(null); loadBackupStatus() }}
+          onSave={s => { setSettings(s); setShowSettings(false); setBackupError(null); setResult(null); loadBackupStatus(); loadProblems() }}
           onClose={() => setShowSettings(false)}
         />
       )}

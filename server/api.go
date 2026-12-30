@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf16"
 )
 
 type MediaItem struct {
@@ -39,34 +41,52 @@ type job struct {
 	mu      sync.Mutex
 	status  string // "idle" | "running" | "done" | "error"
 	indexed int
+	left    leftOut
 	errMsg  string
+	next    string // folder to index after this run; empty if none
 }
 
-func (j *job) start(folderPath string, exiftoolPath string, db *sql.DB, thumb *Thumbnailer, broker *Broker) {
+// start indexes a folder in the background. If a run is under way it returns false; with
+// queue, this one then follows it.
+func (j *job) start(folderPath string, queue bool, exiftoolPath string, db *sql.DB, thumb *Thumbnailer, broker *Broker) bool {
 	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.status == "running" {
+		if queue {
+			j.next = folderPath
+		}
+		return false
+	}
 	j.status = "running"
 	j.indexed = 0
+	j.left = leftOut{}
 	j.errMsg = ""
-	j.mu.Unlock()
 
 	go func() {
-		err := indexFolder(folderPath, exiftoolPath, db, thumb, func() {
+		left, err := indexFolder(folderPath, exiftoolPath, db, thumb, func() {
 			j.mu.Lock()
 			j.indexed++
 			j.mu.Unlock()
 		})
 		j.mu.Lock()
+		j.left = left
 		if err != nil {
 			j.status = "error"
 			j.errMsg = err.Error()
 			log.Printf("index: %v", err)
 		} else {
 			j.status = "done"
-			log.Printf("index: %d new files", j.indexed)
+			log.Printf("index: %d new files, left out %+v", j.indexed, left)
 		}
+		next := j.next
+		j.next = ""
 		j.mu.Unlock()
 		broker.publish("index-done")
+		if next != "" {
+			j.start(next, true, exiftoolPath, db, thumb, broker)
+		}
 	}()
+	return true
 }
 
 // windowOrigin is the address of the page in Harbor's window.
@@ -119,23 +139,45 @@ func AuthMiddleware(token string, next http.Handler) http.Handler {
 
 // uniquePath returns a path that does not yet exist on disk.
 // If dir/filename is taken it tries dir/base_1.ext, dir/base_2.ext, …
-func uniquePath(dir, filename string) string {
+// Names that are too long for Windows are cut.
+func uniquePath(dir, filename string) (string, error) {
+	filename = shortName(dir, filename)
 	ext  := filepath.Ext(filename)
 	base := strings.TrimSuffix(filename, ext)
 	dst  := filepath.Join(dir, filename)
 	for i := 1; ; i++ {
-		if _, err := os.Stat(dst); os.IsNotExist(err) {
-			return dst
+		if _, err := os.Lstat(dst); errors.Is(err, fs.ErrNotExist) {
+			return dst, nil
+		} else if err != nil {
+			return "", err
 		}
 		dst = filepath.Join(dir, fmt.Sprintf("%s_%d%s", base, i, ext))
 	}
 }
 
-func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStore, db *sql.DB, thumb, grid, preview *Thumbnailer, movies *movieLibrary, light *lightVideos, broker *Broker, j *job, bj *backupJob) {
-	tj := newTakeoutJob()
+// shortName cuts a file name so that the whole path stays under 260 characters, with room
+// for a number. FFmpeg, ExifTool and Explorer can't open longer ones.
+func shortName(dir, name string) string {
+	const longest, number, least = 259, 7, 40
+	length := func(s string) int { return len(utf16.Encode([]rune(s))) }
+	room := max(longest-number-length(filepath.Clean(dir))-1, least)
+	if length(name) <= room {
+		return name
+	}
+	ext := filepath.Ext(name)
+	base := []rune(strings.TrimSuffix(name, ext))
+	for len(base) > 1 && length(string(base))+length(ext) > room {
+		base = base[:len(base)-1]
+	}
+	return strings.TrimRight(string(base), " .") + ext
+}
+
+func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStore, db *sql.DB, thumb, grid, preview *Thumbnailer, movies *movieLibrary, light *lightVideos, broker *Broker, j *job, bj *backupJob, watch *mediaWatcher, tools *toolCheck) {
+	tj := newTakeoutJob(filepath.Dir(cfg.path))
 
 	// GET /api/media?year=0&month=0&offset=0 — paginated media list (100 per page).
-	// year=0 and month=0 mean no filter (return all). album=<id> and favorite=1 narrow it.
+	// year=0 and month=0 mean no filter (return all). album=<id>, favorite=1 and undated=1
+	// narrow it.
 	mux.HandleFunc("GET /api/media", func(w http.ResponseWriter, r *http.Request) {
 		const pageSize = 100
 		q := r.URL.Query()
@@ -145,7 +187,7 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 		album, _  := strconv.ParseInt(q.Get("album"), 10, 64)
 
 		// Build WHERE clause dynamically based on filters.
-		where := `WHERE (? = 0 OR CAST(SUBSTR(date_taken, 1, 4) AS INTEGER) = ?)
+		where := `WHERE missing = 0 AND (? = 0 OR CAST(SUBSTR(date_taken, 1, 4) AS INTEGER) = ?)
 		      AND (? = 0 OR CAST(SUBSTR(date_taken, 6, 2) AS INTEGER) = ?)`
 		args := []any{year, year, month, month}
 		if album != 0 {
@@ -155,6 +197,9 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 		if q.Get("favorite") == "1" {
 			where += ` AND favorite = 1`
 		}
+		if q.Get("undated") == "1" {
+			where += ` AND NOT ` + hasDate
+		}
 
 		var total int
 		db.QueryRow(`SELECT COUNT(*) FROM media `+where, args...).Scan(&total)
@@ -162,7 +207,7 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 		rows, err := db.Query(
 			`SELECT id, filename, COALESCE(date_taken, ''), COALESCE(latitude, 0), COALESCE(longitude, 0),
 			   COALESCE(make, ''), COALESCE(model, ''), COALESCE(duration, 0), favorite
-			 FROM media `+where+` ORDER BY date_taken DESC, id DESC LIMIT ? OFFSET ?`,
+			 FROM media `+where+` ORDER BY `+hasDate+` DESC, date_taken DESC, id DESC LIMIT ? OFFSET ?`,
 			append(args, pageSize, offset)...,
 		)
 		if err != nil {
@@ -197,7 +242,7 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 				CAST(SUBSTR(date_taken, 6, 2) AS INTEGER) AS month,
 				COUNT(*) AS count
 			FROM media
-			WHERE date_taken != '' AND LENGTH(date_taken) >= 7
+			WHERE missing = 0 AND ` + hasDate + `
 			GROUP BY year, month
 			ORDER BY year DESC, month DESC
 		`)
@@ -221,6 +266,47 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 		json.NewEncoder(w).Encode(buckets)
 	})
 
+	// GET /api/counts — how many photos and videos there are, and how many without a date.
+	mux.HandleFunc("GET /api/counts", func(w http.ResponseWriter, r *http.Request) {
+		var total, undated int
+		err := db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(NOT `+hasDate+`), 0) FROM media WHERE missing = 0`).Scan(&total, &undated)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, map[string]int{"total": total, "undated": undated})
+	})
+
+	// GET /api/problems — what keeps Harbor from working fully, for the window to show.
+	mux.HandleFunc("GET /api/problems", func(w http.ResponseWriter, r *http.Request) {
+		s := cfg.get()
+		texts := []string{}
+		if tools != nil {
+			for _, err := range tools.current() {
+				texts = append(texts, err.Error())
+			}
+			if s.ToolsDir != tools.dir {
+				texts = append(texts, "Close Harbor and start it again to use the new tools folder.")
+			}
+		}
+		if !isFolder(s.MediaFolder) {
+			texts = append(texts, fmt.Sprintf("Your photo folder can't be opened: %s. Connect its drive or choose another folder in Settings.", s.MediaFolder))
+		} else if watch != nil && len(texts) == 0 && !watch.watching(s.MediaFolder) {
+			texts = append(texts, "New photos are not added by themselves right now. Click Find New Photos to try again.")
+		}
+		writeJSON(w, map[string]any{"problems": texts})
+	})
+
+	// openMedia starts everything that works on the photo folder.
+	openMedia := func(folder string) {
+		if watch == nil {
+			return
+		}
+		watch.watch(folder)
+		j.start(folder, true, exiftoolPath, db, thumb, broker)
+		broker.publish("problems")
+	}
+
 	// GET /api/settings — return current settings as JSON.
 	mux.HandleFunc("GET /api/settings", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -228,8 +314,8 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 	})
 
 	// POST /api/settings — update and persist settings.
-	// Tool path changes take effect on next server restart.
-	// MediaFolder change takes effect immediately for the next index run.
+	// Tool path changes take effect on next server restart. A new media or movies folder
+	// is watched and searched at once.
 	mux.HandleFunc("POST /api/settings", func(w http.ResponseWriter, r *http.Request) {
 		// Whatever the request leaves out stays as it is.
 		current := cfg.get()
@@ -239,8 +325,8 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 			return
 		}
 		s.APIToken, s.IPhoneAppDir = current.APIToken, current.IPhoneAppDir
-		if s.MediaFolder == "" {
-			http.Error(w, "media_folder is required", http.StatusBadRequest)
+		if err := checkFolders(current, &s); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		if s.BackupDest != "" && isInside(s.BackupDest, s.MediaFolder) {
@@ -251,28 +337,30 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 			http.Error(w, "save failed: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		if s.MediaFolder != current.MediaFolder {
+			go openMedia(s.MediaFolder)
+		}
+		if s.MoviesFolder != current.MoviesFolder && s.MoviesFolder != "" {
+			go movies.startSoon(s.MoviesFolder)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(cfg.get())
 	})
 
-	// POST /api/index — start a background indexing job.
+	// POST /api/index — look for new photos in media_folder, in the background.
 	mux.HandleFunc("POST /api/index", func(w http.ResponseWriter, r *http.Request) {
-		path := r.FormValue("path")
-		if path == "" {
-			http.Error(w, "missing path", http.StatusBadRequest)
+		folder := cfg.get().MediaFolder
+		if !isFolder(folder) {
+			http.Error(w, "Your photo folder can't be opened: "+folder, http.StatusBadRequest)
 			return
 		}
-
-		j.mu.Lock()
-		running := j.status == "running"
-		j.mu.Unlock()
-
-		if running {
-			http.Error(w, "index already running", http.StatusConflict)
+		if watch != nil {
+			watch.watch(folder) // in case it could not be watched before
+		}
+		if !j.start(folder, false, exiftoolPath, db, thumb, broker) {
+			http.Error(w, "Harbor is already looking for new photos.", http.StatusConflict)
 			return
 		}
-
-		j.start(path, exiftoolPath, db, thumb, broker)
 
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"status":"started"}`))
@@ -284,6 +372,7 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 		status := j.status
 		indexed := j.indexed
 		errMsg := j.errMsg
+		left := j.left
 		j.mu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
@@ -291,11 +380,18 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 			"status":  status,
 			"indexed": indexed,
 			"error":   errMsg,
+			"left":    left,
 		})
 	})
 
 	// GET /api/events — SSE stream, pushes "new-file" and "index-done" events.
 	mux.HandleFunc("GET /api/events", broker.ServeSSE)
+
+	// GET /api/media/{id}/state — why a video does not play: "ok" means that the file is
+	// whole, so its format is the reason. Or "damaged", or "missing".
+	mux.HandleFunc("GET /api/media/{id}/state", func(w http.ResponseWriter, r *http.Request) {
+		serveVideoState(w, db, `SELECT path FROM media WHERE id = ?`, r.PathValue("id"), movies.player.ffmpegPath)
+	})
 
 	// GET /api/stream/{id} — serve original file with range-request support (photos + videos).
 	mux.HandleFunc("GET /api/stream/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -400,6 +496,16 @@ func registerHandlers(mux *http.ServeMux, exiftoolPath string, cfg *settingsStor
 		tj.cancel()
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"status":"cancelled"}`))
+	})
+
+	// DELETE /api/takeout/unfinished — don't offer to continue an import any more.
+	mux.HandleFunc("DELETE /api/takeout/unfinished", func(w http.ResponseWriter, r *http.Request) {
+		if tj.busy() {
+			http.Error(w, "An import is running.", http.StatusConflict)
+			return
+		}
+		tj.forget()
+		writeJSON(w, map[string]string{"status": "ok"})
 	})
 
 	// ── iPhone upload ─────────────────────────────────────────────────────────

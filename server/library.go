@@ -28,7 +28,7 @@ func mediaKind(filename string) int {
 	switch strings.ToLower(filepath.Ext(filename)) {
 	case ".gif":
 		return kindGIF
-	case ".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".avif":
+	case ".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".avif", ".bmp", ".tif", ".tiff":
 		return kindPhoto
 	}
 	return kindVideo
@@ -42,7 +42,7 @@ type timelineItem [5]any
 // timeline lists every photo and video, newest first, with undated ones at the end.
 // The version changes whenever the list does.
 func timeline(db *sql.DB) (string, []timelineItem, error) {
-	rows, err := db.Query(`SELECT id, filename, COALESCE(date_taken, ''), COALESCE(duration, 0), favorite FROM media ORDER BY date_taken DESC, id DESC`)
+	rows, err := db.Query(`SELECT id, filename, COALESCE(date_taken, ''), COALESCE(duration, 0), favorite FROM media WHERE missing = 0 ORDER BY date_taken DESC, id DESC`)
 	if err != nil {
 		return "", nil, err
 	}
@@ -76,6 +76,11 @@ func timeline(db *sql.DB) (string, []timelineItem, error) {
 	}
 	return strconv.FormatUint(hash.Sum64(), 16), append(dated, undated...), nil
 }
+
+// hasDate is plausibleDate in SQL, exact to the month.
+const hasDate = `(COALESCE(date_taken, '') GLOB '[0-9][0-9][0-9][0-9]:[01][0-9]:[0-3][0-9]*'
+	AND SUBSTR(date_taken, 1, 7) >= '1826:01' AND SUBSTR(date_taken, 6, 2) BETWEEN '01' AND '12'
+	AND SUBSTR(date_taken, 1, 7) <= STRFTIME('%Y:%m', 'now', '+2 days'))`
 
 // plausibleDate rejects what damaged metadata yields, such as year 2036 or 156347.
 func plausibleDate(date string) bool {
@@ -202,8 +207,8 @@ func registerLibraryHandlers(mux *http.ServeMux, cfg *settingsStore, db *sql.DB,
 			return
 		}
 		// If the drive is unplugged, its files are not gone.
-		if _, err := os.Stat(cfg.get().MediaFolder); err != nil {
-			http.Error(w, "The media folder is not available on the PC", http.StatusInternalServerError)
+		if !isFolder(cfg.get().MediaFolder) {
+			http.Error(w, noMediaFolder, http.StatusInternalServerError)
 			return
 		}
 		type failure struct {

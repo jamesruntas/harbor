@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -15,17 +16,80 @@ import (
 const exifDate = "2006:01:02 15:04:05"
 
 // ownDate is the date in a file as it is written there. Photos use DateTimeOriginal,
-// most videos only CreateDate.
+// most videos only CreateDate. Dates that can't be right count as none: some cameras
+// write blanks, and videos saved from other apps often have zeros.
 func ownDate(get func(string) string) string {
-	date := get("DateTimeOriginal")
-	if date == "" {
-		date = get("CreateDate")
+	for _, field := range []string{"DateTimeOriginal", "CreateDate"} {
+		date := get(field)
+		if plausibleDate(date) {
+			return date
+		}
+		if len(date) == len("2024:03:15 14:22") && plausibleDate(date+":00") {
+			return date + ":00"
+		}
 	}
-	// Videos saved from other apps often have an all-zero date, which means unknown.
-	if strings.HasPrefix(date, "0000") {
-		return ""
+	return ""
+}
+
+// noTime ends the date of a photo of which only the day is known.
+const noTime = " 00:00:00"
+
+// The date in names such as IMG_20240315_142201.jpg, PXL_20240315_142201123.jpg,
+// IMG-20240315-WA0001.jpg, Screenshot 2024-03-15 at 14.22.01.png.
+var nameDates = []*regexp.Regexp{
+	regexp.MustCompile(`(?:^|[^0-9A-Za-z])((?:19|20)\d\d)([01]\d)([0-3]\d)[-_ T]?([0-2]\d)([0-5]\d)([0-5]\d)(?:\d{3})?(?:[^0-9A-Za-z]|$)`),
+	regexp.MustCompile(`(?:^|[^0-9A-Za-z])((?:19|20)\d\d)[-_.]([01]\d)[-_.]([0-3]\d)(?:[-_ T.]| at )([0-2]\d)[-_.]?([0-5]\d)[-_.]?([0-5]\d)(?:[^0-9A-Za-z]|$)`),
+	regexp.MustCompile(`(?:^|[^0-9A-Za-z])((?:19|20)\d\d)([01]\d)([0-3]\d)(?:[^0-9A-Za-z]|$)`),
+	regexp.MustCompile(`(?:^|[^0-9A-Za-z])((?:19|20)\d\d)[-_.]([01]\d)[-_.]([0-3]\d)(?:[^0-9A-Za-z]|$)`),
+}
+
+// dateFromName reads the date that phones and apps put into file names, or returns "".
+func dateFromName(path string) string {
+	name := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	for _, re := range nameDates {
+		m := re.FindStringSubmatch(name)
+		if m == nil {
+			continue
+		}
+		date := m[1] + ":" + m[2] + ":" + m[3] + noTime
+		if len(m) > 4 {
+			date = m[1] + ":" + m[2] + ":" + m[3] + " " + m[4] + ":" + m[5] + ":" + m[6]
+		}
+		if plausibleDate(date) {
+			return date
+		}
 	}
-	return date
+	return ""
+}
+
+// datesFromNames dates the photos in the library that have no date of their own but one
+// in their name.
+func datesFromNames(db *sql.DB) {
+	rows, err := db.Query(`SELECT id, filename FROM media WHERE NOT ` + hasDate)
+	if err != nil {
+		log.Printf("dates: cannot list media: %v", err)
+		return
+	}
+	dates := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var filename string
+		if rows.Scan(&id, &filename) == nil {
+			if date := dateFromName(filename); date != "" {
+				dates[id] = date
+			}
+		}
+	}
+	rows.Close()
+	for id, date := range dates {
+		if _, err := db.Exec(`UPDATE media SET date_taken = ? WHERE id = ?`, date, id); err != nil {
+			log.Printf("dates: %v", err)
+			return
+		}
+	}
+	if len(dates) > 0 {
+		log.Printf("dates: read %d from file names", len(dates))
+	}
 }
 
 // dateTaken is when a photo or video was taken, by the clock of that place.
@@ -127,7 +191,7 @@ func updateVideos(et *exiftool.Exiftool, db *sql.DB, ffmpegPath string) {
 			get = fieldReader(m[0].Fields)
 		}
 		date := v.date
-		if date == ownDate(get) {
+		if date != "" && date == ownDate(get) {
 			date = dateTaken(v.filename, get)
 		}
 		if _, err := db.Exec(`UPDATE media SET duration = ?, date_taken = ? WHERE id = ?`,

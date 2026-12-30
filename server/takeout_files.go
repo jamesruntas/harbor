@@ -101,7 +101,10 @@ func extractEntry(f *zip.File, dest string) error {
 	}
 	// Never write over another photo; identical ones are found as duplicates later.
 	if isMediaFile(dest) {
-		dest = uniquePath(filepath.Split(dest))
+		if dest, err = uniquePath(filepath.Split(dest)); err != nil {
+			os.Remove(tmp)
+			return err
+		}
 	}
 	return os.Rename(tmp, dest)
 }
@@ -217,17 +220,62 @@ func readFolder(dir string) googleFolder {
 	return out
 }
 
-var yearFolderRe = regexp.MustCompile(`^photos from \d{4}$`)
+// Google names its folders in the language of the account. These are the names in the most
+// common ones; isYearFolder also recognizes the year folders of others.
+var (
+	yearFolderRe = regexp.MustCompile(`^(photos from|fotos von|fotos aus|photos de|photos du|fotos de|fotos del|foto del|foto da|foto dal|foto's van|foto's uit) \d{4}$`)
 
-// Takeout folders that hold photos but are not albums.
-var notAlbums = map[string]bool{
-	"google photos": true, "takeout": true, "archive": true, "trash": true, "bin": true, "failed videos": true,
-}
+	// Folders that hold photos but are not albums.
+	notAlbums = map[string]bool{
+		"takeout": true, "google photos": true, "google fotos": true, "google foto": true, "google foto's": true,
+		"archive": true, "archiv": true, "archivo": true, "archivio": true, "archief": true, "arquivo": true, "archives": true,
+		"failed videos": true,
+	}
+	trashFolders = map[string]bool{
+		"trash": true, "bin": true, "papierkorb": true, "corbeille": true, "papelera": true, "cestino": true,
+		"prullenbak": true, "lixeira": true, "lixo": true,
+	}
+
+	oneYear = regexp.MustCompile(`^\D*((?:19|20)\d\d)\D*$`)
+)
 
 // isAlbum reports whether a Takeout folder is an album the user made.
-func isAlbum(dir string) bool {
+func isAlbum(dir string, folder googleFolder) bool {
 	name := strings.ToLower(filepath.Base(dir))
-	return !notAlbums[name] && !yearFolderRe.MatchString(name) && !strings.HasPrefix(name, exportPrefix)
+	return !notAlbums[name] && !trashFolders[name] && !strings.HasPrefix(name, exportPrefix) && !isYearFolder(name, folder)
+}
+
+// isYearFolder reports whether Google sorted these photos by year. In a language that is
+// not in the list it goes by this: albums come with a title, and a year folder holds only
+// photos from the year in its name.
+func isYearFolder(name string, folder googleFolder) bool {
+	if yearFolderRe.MatchString(strings.ReplaceAll(name, "’", "'")) {
+		return true
+	}
+	m := oneYear.FindStringSubmatch(name)
+	if m == nil || folder.title != "" || len(folder.sidecars) == 0 {
+		return false
+	}
+	for _, s := range folder.sidecars {
+		// New Year's Eve can be in either year, depending on the time zone.
+		if s.taken.AddDate(0, 0, -1).Format("2006") != m[1] && s.taken.AddDate(0, 0, 1).Format("2006") != m[1] {
+			return false
+		}
+	}
+	return true
+}
+
+// Google adds this to the name of an edited copy, in the language of the account.
+var editedSuffixes = []string{"-edited", "-bearbeitet", "-modifié", "-editado", "-editada", "-modificato", "-modificata", "-bewerkt"}
+
+// cutEdited returns the name of the original if stem names an edited copy.
+func cutEdited(stem string) (string, bool) {
+	for _, suffix := range editedSuffixes {
+		if original, ok := strings.CutSuffix(stem, suffix); ok {
+			return original, true
+		}
+	}
+	return stem, false
 }
 
 // albumNames gives each album folder its name: the title from Google, or the folder
@@ -235,7 +283,7 @@ func isAlbum(dir string) bool {
 func albumNames(folders map[string]googleFolder) map[string]string {
 	dirs := make([]string, 0, len(folders))
 	for dir := range folders {
-		if isAlbum(dir) {
+		if isAlbum(dir, folders[dir]) {
 			dirs = append(dirs, dir)
 		}
 	}
@@ -295,7 +343,7 @@ func findSidecar(sidecars []sidecar, filename string) *sidecar {
 			return s
 		}
 	}
-	if original, edited := strings.CutSuffix(stem, "-edited"); edited {
+	if original, edited := cutEdited(stem); edited {
 		return lookup(original+ext, counter)
 	}
 	if ext == ".mov" || ext == ".mp4" {
@@ -326,13 +374,19 @@ type library struct {
 
 var syncPrefixRe = regexp.MustCompile(`^\d{4}-\d\d-\d\dt\d{6}_`)
 
-// nameKey makes file names comparable: lower case, and .jpeg equals .jpg.
+// nameKey makes file names comparable: lower case, .jpeg equals .jpg, and edited copies
+// end in -edited.
 func nameKey(name string) string {
 	name = strings.ToLower(name)
-	if stem, ok := strings.CutSuffix(name, ".jpeg"); ok {
-		return stem + ".jpg"
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	if ext == ".jpeg" {
+		ext = ".jpg"
 	}
-	return name
+	if original, edited := cutEdited(stem); edited {
+		stem = original + "-edited"
+	}
+	return stem + ext
 }
 
 // googleNames returns the names Google may use for a file saved by the phone sync,
@@ -355,6 +409,12 @@ func googleNames(filename string) []string {
 func scanLibrary(mediaFolder string) (*library, error) {
 	lib := &library{bySize: map[int64][]string{}, byName: map[string][]libraryFile{}, hashes: map[string]string{}}
 	err := filepath.WalkDir(mediaFolder, func(path string, d fs.DirEntry, err error) error {
+		if path != mediaFolder && errors.Is(err, fs.ErrPermission) {
+			// Harbor may not look into this folder, now or later. Any other error could be
+			// a drive that fails, and photos not seen now would be stored twice.
+			log.Printf("library: skipped %s: %v", path, err)
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -427,7 +487,7 @@ func sameMoment(a, b time.Time) bool {
 
 // Photo and video types that Google exports but Harbor cannot show.
 var unsupportedMedia = map[string]bool{
-	".dng": true, ".cr2": true, ".nef": true, ".arw": true, ".mp": true,
+	".dng": true, ".cr2": true, ".cr3": true, ".nef": true, ".arw": true, ".raf": true, ".orf": true, ".rw2": true, ".mp": true,
 }
 
 func isMediaFile(path string) bool {
@@ -536,14 +596,14 @@ func planImport(extractDir, mediaFolder string, onProgress func(done, total int)
 			// The title is the uncut name, but for an edited copy or a Live Photo
 			// video it names the original photo, not this file.
 			title := nameKey(side.title)
-			edited := strings.Contains(strings.ToLower(name), "-edited")
+			edited := strings.Contains(file.names[0], "-edited")
 			if title != file.names[0] && !edited && filepath.Ext(title) == filepath.Ext(file.names[0]) {
 				file.names = append(file.names, title)
 			}
 		}
 
 		folder := strings.ToLower(filepath.Base(filepath.Clean(dir)))
-		if folder == "trash" || folder == "bin" || side != nil && side.trashed {
+		if trashFolders[folder] || side != nil && side.trashed {
 			plan.trashCount++
 			continue
 		}
@@ -655,7 +715,10 @@ var errNotEmpty = errors.New("the empty file has been filled in since the previe
 func placeFile(f importFile, mediaFolder string) (string, error) {
 	dest := f.fill
 	if dest == "" {
-		dest = uniquePath(mediaFolder, filepath.Base(f.src))
+		var err error
+		if dest, err = uniquePath(mediaFolder, filepath.Base(f.src)); err != nil {
+			return "", err
+		}
 	} else if err := stillEmpty(dest); err != nil {
 		return "", err
 	}
@@ -717,13 +780,18 @@ func saveDetails(db *sql.DB, path string, d *photoDetails) error {
 	}
 	defer tx.Rollback()
 	var id int64
-	if err := tx.QueryRow(`SELECT id FROM media WHERE path = ?`, path).Scan(&id); err != nil {
+	if err := tx.QueryRow(`SELECT id FROM media WHERE path = ? COLLATE NOCASE`, path).Scan(&id); err != nil {
 		return err
 	}
 	if !d.taken.IsZero() {
-		// Screenshots and saved pictures carry no date of their own.
-		if _, err := tx.Exec(`UPDATE media SET date_taken = ? WHERE id = ? AND COALESCE(date_taken, '') = ''`,
-			d.taken.Format("2006:01:02 15:04:05"), id); err != nil {
+		// Screenshots and saved pictures carry no date of their own. A name that says only
+		// the day is less than what is known here.
+		dayOnly := dateFromName(path)
+		if !strings.HasSuffix(dayOnly, noTime) {
+			dayOnly = ""
+		}
+		if _, err := tx.Exec(`UPDATE media SET date_taken = ? WHERE id = ? AND (NOT `+hasDate+` OR date_taken = ?)`,
+			d.taken.Format(exifDate), id, dayOnly); err != nil {
 			return err
 		}
 	}

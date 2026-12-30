@@ -29,7 +29,7 @@ var (
 func listAlbums(db *sql.DB) ([]album, error) {
 	rows, err := db.Query(`SELECT a.id, a.name, m.id FROM albums a
 		LEFT JOIN album_media am ON am.album_id = a.id
-		LEFT JOIN media m ON m.id = am.media_id
+		LEFT JOIN media m ON m.id = am.media_id AND m.missing = 0
 		ORDER BY a.name COLLATE NOCASE, a.id, m.date_taken DESC, m.id DESC`)
 	if err != nil {
 		return nil, err

@@ -54,18 +54,10 @@ export function GetTakeoutStatus() {
   return window['go']['main']['App']['GetTakeoutStatus']();
 }
 
-export function IndexFolder(arg1) {
-  return window['go']['main']['App']['IndexFolder'](arg1);
-}
-
-export function IndexMovies() {
-  return window['go']['main']['App']['IndexMovies']();
+export function GetStartProblem() {
+  return window['go']['main']['App']['GetStartProblem']();
 }
 
 export function PickFolder() {
   return window['go']['main']['App']['PickFolder']();
-}
-
-export function StartTakeout(arg1) {
-  return window['go']['main']['App']['StartTakeout'](arg1);
 }

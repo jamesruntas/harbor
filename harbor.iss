@@ -36,6 +36,7 @@ Source: "server\server.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 ; Bundled tools
 Source: "tools\exiftool.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
+Source: "tools\exiftool_files\*"; DestDir: "{app}\tools\exiftool_files"; Flags: ignoreversion recursesubdirs
 Source: "tools\ffmpeg.exe";   DestDir: "{app}\tools"; Flags: ignoreversion
 
 [Icons]

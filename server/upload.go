@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -20,6 +19,9 @@ import (
 
 	exiftool "github.com/barasher/go-exiftool"
 )
+
+// Shown on the phone, so without the path, which means nothing there.
+const noMediaFolder = "Harbor can't open its photo folder on the PC. Check that the drive is connected and that the folder in Harbor's Settings exists."
 
 const uploadTempPattern = ".harbor-upload-*.tmp"
 
@@ -64,7 +66,8 @@ func (u *uploader) library(mediaFolder string) (*library, error) {
 	}
 	lib, err := scanLibrary(mediaFolder)
 	if err != nil {
-		return nil, fmt.Errorf("cannot read the media folder: %w", err)
+		log.Printf("upload: cannot read the media folder: %v", err)
+		return nil, errors.New(noMediaFolder)
 	}
 	u.lib, u.libFolder, u.libRead = lib, mediaFolder, time.Now()
 	return lib, nil
@@ -201,7 +204,9 @@ func (u *uploader) receive(body io.Reader, name string, taken time.Time, mediaFo
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			return "", "", err
 		}
-		dest = uniquePath(dir, local.Format("2006-01-02T150405")+"_"+name)
+		if dest, err = uniquePath(dir, local.Format("2006-01-02T150405")+"_"+name); err != nil {
+			return "", "", err
+		}
 	}
 	if err := os.Rename(tmp, dest); err != nil {
 		return "", "", err
@@ -260,7 +265,12 @@ func registerUploadHandlers(mux *http.ServeMux, cfg *settingsStore, u *uploader,
 	ready := func(w http.ResponseWriter) string {
 		mediaFolder := cfg.get().MediaFolder
 		if mediaFolder == "" {
-			http.Error(w, "No media folder is set in Harbor", http.StatusInternalServerError)
+			http.Error(w, "No photo folder is set in Harbor. Choose one in its Settings on the PC.", http.StatusInternalServerError)
+			return ""
+		}
+		if !isFolder(mediaFolder) {
+			// The phone waits and tries again.
+			http.Error(w, noMediaFolder, http.StatusServiceUnavailable)
 			return ""
 		}
 		if importing() {

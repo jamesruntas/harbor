@@ -19,34 +19,59 @@ import (
 // 2 seconds, so it is fully written first — important for Syncthing transfers.
 //
 // The watcher keeps a single ExifTool process alive for its lifetime,
-// avoiding the per-file spawn overhead of the bulk indexer.
-func startWatcher(folderPath string, exiftoolPath string, db *sql.DB, thumb *Thumbnailer, broker *Broker) error {
+// avoiding the per-file spawn overhead of the bulk indexer. The returned function
+// ends it.
+func startWatcher(folderPath string, exiftoolPath string, db *sql.DB, thumb *Thumbnailer, broker *Broker) (func(), error) {
 	et, err := newExiftool(exiftoolPath)
 	if err != nil {
-		return fmt.Errorf("watcher: exiftool init failed: %w", err)
+		return nil, err
 	}
 
 	fw, err := fsnotify.NewWatcher()
 	if err != nil {
 		et.Close()
-		return fmt.Errorf("watcher: fsnotify init failed: %w", err)
+		return nil, fmt.Errorf("fsnotify init failed: %w", err)
 	}
 
 	if err := fw.Add(folderPath); err != nil {
 		et.Close()
 		fw.Close()
-		return fmt.Errorf("watcher: cannot watch %s: %w", folderPath, err)
+		return nil, fmt.Errorf("cannot watch %s: %w", folderPath, err)
 	}
 	watchTree(fw, folderPath, nil)
 
 	log.Printf("watcher: watching %s (%d folders)", folderPath, len(fw.WatchList()))
 
+	// Files are indexed while holding working, so that ExifTool ends between two of them.
+	var working sync.RWMutex
+	stopped := false
+	stop := func() {
+		fw.Close()
+		working.Lock()
+		defer working.Unlock()
+		if !stopped {
+			stopped = true
+			et.Close()
+		}
+	}
+
 	go func() {
-		defer et.Close()
-		defer fw.Close()
+		defer stop()
 
 		var mu sync.Mutex
 		pending := map[string]*time.Timer{}
+
+		// Files that disappear are looked for once it is quiet again: a folder that is
+		// moved reports every one of them.
+		recheck := time.AfterFunc(time.Hour, func() {
+			working.RLock()
+			defer working.RUnlock()
+			if !stopped && checkFiles(db, folderPath) {
+				broker.publish("deleted")
+			}
+		})
+		recheck.Stop()
+		defer recheck.Stop()
 
 		// schedule (re)starts the quiet period for a file.
 		schedule := func(path string) {
@@ -63,7 +88,12 @@ func startWatcher(folderPath string, exiftoolPath string, db *sql.DB, thumb *Thu
 				delete(pending, path)
 				mu.Unlock()
 
-				if indexFile(path, et, db, thumb) {
+				working.RLock()
+				defer working.RUnlock()
+				if stopped {
+					return
+				}
+				if added, _ := indexFile(path, et, db, thumb); added {
 					broker.publish("new-file")
 				}
 			})
@@ -74,6 +104,12 @@ func startWatcher(folderPath string, exiftoolPath string, db *sql.DB, thumb *Thu
 			case event, ok := <-fw.Events:
 				if !ok {
 					return
+				}
+				if event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename) {
+					// A name without an extension may have been a folder.
+					if ext := strings.ToLower(filepath.Ext(event.Name)); ext == "" || supportedExts[ext] {
+						recheck.Reset(3 * time.Second)
+					}
 				}
 				if !event.Has(fsnotify.Create) && !event.Has(fsnotify.Write) {
 					continue
@@ -99,7 +135,51 @@ func startWatcher(folderPath string, exiftoolPath string, db *sql.DB, thumb *Thu
 		}
 	}()
 
-	return nil
+	return stop, nil
+}
+
+// mediaWatcher watches the photo folder from Settings, whichever that is.
+type mediaWatcher struct {
+	exiftoolPath string
+	db           *sql.DB
+	thumb        *Thumbnailer
+	broker       *Broker
+
+	mu     sync.Mutex
+	folder string // being watched; empty if none
+	stop   func()
+}
+
+// watch switches to folder. If that is being watched already, nothing changes.
+func (m *mediaWatcher) watch(folder string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.folder != "" && m.folder == folder {
+		return
+	}
+	if m.folder != "" {
+		log.Printf("watcher: no longer watching %s", m.folder)
+		m.stop()
+		m.folder = ""
+	}
+	if folder == "" {
+		return
+	}
+	stop, err := startWatcher(folder, m.exiftoolPath, m.db, m.thumb, m.broker)
+	if err != nil {
+		log.Printf("watcher disabled: %v", err)
+		return
+	}
+	m.folder, m.stop = folder, stop
+}
+
+// watching reports whether folder is being watched, or may be in a moment.
+func (m *mediaWatcher) watching(folder string) bool {
+	if !m.mu.TryLock() {
+		return true
+	}
+	defer m.mu.Unlock()
+	return m.folder == folder
 }
 
 // watchTree watches dir and every folder below it. onFile, if set, is called for

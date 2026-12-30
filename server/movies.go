@@ -87,10 +87,18 @@ func (l *movieLibrary) start(folder string) bool {
 	return true
 }
 
+// startSoon starts once a search that is under way has ended.
+func (l *movieLibrary) startSoon(folder string) {
+	for !l.start(folder) {
+		time.Sleep(time.Second)
+	}
+}
+
 // scan makes the database match the folder and returns how many videos are new.
 func (l *movieLibrary) scan(folder string) (int, error) {
 	if _, err := os.ReadDir(folder); err != nil {
-		return 0, fmt.Errorf("cannot read the movies folder: %w", err) // unplugged, maybe
+		log.Printf("movies: %v", err)
+		return 0, fmt.Errorf("The movies folder can't be opened: %s", folder) // unplugged, maybe
 	}
 	known := map[string]int64{}
 	stamp := map[string]string{}
@@ -192,6 +200,9 @@ func readCover(folder, path string, info fs.FileInfo) (coverFile, bool) {
 // inspectNew finds out how long new videos are and whether they are whole, then takes a
 // picture from each.
 func (l *movieLibrary) inspectNew() {
+	if !isFile(l.player.ffmpegPath) {
+		return // every video would look damaged
+	}
 	type video struct {
 		id   int64
 		path string
@@ -230,6 +241,25 @@ func (l *movieLibrary) inspectNew() {
 			l.stills.generateAsync(v.id, v.path)
 		}
 	}
+}
+
+// serveVideoState answers with what a look at the file says: ok, damaged or missing.
+func serveVideoState(w http.ResponseWriter, db *sql.DB, query, id, ffmpegPath string) {
+	var path string
+	if err := db.QueryRow(query, id).Scan(&path); err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	state := "ok"
+	if !isFile(path) {
+		state = "missing"
+	} else if isFile(ffmpegPath) {
+		info, err := probeVideo(ffmpegPath, path)
+		if err == nil && (info.video == "" || looksEmpty(path)) {
+			state = "damaged"
+		}
+	}
+	writeJSON(w, map[string]string{"state": state})
 }
 
 // looksEmpty reports whether a file is mostly zeros, as an unfinished download is: its
@@ -407,11 +437,11 @@ func registerMovieHandlers(mux *http.ServeMux, cfg *settingsStore, db *sql.DB, l
 	mux.HandleFunc("POST /api/movies/index", func(w http.ResponseWriter, r *http.Request) {
 		folder := cfg.get().MoviesFolder
 		if folder == "" {
-			http.Error(w, "movies_folder not set — save it in Settings first", http.StatusBadRequest)
+			http.Error(w, "Choose a movies folder in Settings first.", http.StatusBadRequest)
 			return
 		}
 		if !l.start(folder) {
-			http.Error(w, "index already running", http.StatusConflict)
+			http.Error(w, "Harbor is already searching the movies folder.", http.StatusConflict)
 			return
 		}
 		writeJSON(w, map[string]string{"status": "started"})
@@ -423,6 +453,11 @@ func registerMovieHandlers(mux *http.ServeMux, cfg *settingsStore, db *sql.DB, l
 		answer := map[string]any{"status": l.job.status, "indexed": l.job.indexed, "error": l.job.errMsg}
 		l.job.mu.Unlock()
 		writeJSON(w, answer)
+	})
+
+	// GET /api/movies/state/{id} — as for photos and videos.
+	mux.HandleFunc("GET /api/movies/state/{id}", func(w http.ResponseWriter, r *http.Request) {
+		serveVideoState(w, db, `SELECT path FROM movies WHERE id = ?`, r.PathValue("id"), l.player.ffmpegPath)
 	})
 
 	// GET /api/movies/stream/{id} — serve original movie file with range-request support.

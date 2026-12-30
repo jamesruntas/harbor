@@ -7,7 +7,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +24,7 @@ type App struct {
 	ctx   context.Context
 	http  *http.Client  // for the server; waits until it has started
 	ready chan struct{} // closed when the server answers, or will not start
+	why   string        // why it did not start; set before ready is closed
 
 	serverJob windows.Handle
 
@@ -74,13 +74,13 @@ func findServerBinary() (string, error) {
 			return candidate, nil
 		}
 	}
-	return "", fmt.Errorf("server binary not found — build it first: cd server && go build -o server.exe .")
+	return "", fmt.Errorf("server.exe was not found. Build it first: open the server folder and run go build -o server.exe .")
 }
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	go func() {
-		a.startServer()
+		a.why = a.startServer()
 		close(a.ready)
 		a.startPhoneApp()
 	}()
@@ -89,25 +89,26 @@ func (a *App) startup(ctx context.Context) {
 // How long the server may take to start. It checks the whole library first.
 const serverStartTimeout = 60 * time.Second
 
-// startServer starts the server and returns when it answers. Its messages are in
-// server.log.
-func (a *App) startServer() {
+// startServer starts the server and returns when it answers, or else what went wrong. Its
+// messages are in server.log.
+func (a *App) startServer() string {
 	if serverAnswers() {
 		log.Print("startup: the server is already running")
-		return
+		return ""
 	}
 	bin, err := findServerBinary()
 	if err != nil {
-		log.Printf("startup: %v", err)
-		return
+		return err.Error()
 	}
 
 	cmd := exec.Command(bin)
 	cmd.Dir = filepath.Dir(bin)
+	messages := &lastMessages{}
+	cmd.Stderr = messages
+	cmd.WaitDelay = 2 * time.Second // a tool it started may keep the pipe open
 	job, err := startHidden(cmd)
 	if err != nil {
-		log.Printf("startup: failed to start server: %v", err)
-		return
+		return fmt.Sprintf("Windows can't run %s: %v", bin, err)
 	}
 	a.mu.Lock()
 	if a.closed {
@@ -126,15 +127,49 @@ func (a *App) startServer() {
 	for !serverAnswers() {
 		select {
 		case <-ended:
-			log.Print("startup: the server stopped, see server.log")
-			return
+			return messages.reason()
 		case <-timeout:
-			log.Print("startup: the server does not answer")
-			return
+			return "The server has not answered for a minute. Close Harbor and start it again. If that doesn't help, " + serverLog + " may say why."
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
 	log.Printf("startup: server started (pid %d)", cmd.Process.Pid)
+	return ""
+}
+
+const serverLog = `%APPDATA%\Harbor\server.log`
+
+// lastMessages keeps the end of what the server prints.
+type lastMessages struct {
+	mu   sync.Mutex
+	text []byte
+}
+
+func (l *lastMessages) Write(p []byte) (int, error) {
+	const most = 8 << 10
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.text = append(l.text, p...)
+	if len(l.text) > most {
+		l.text = append([]byte(nil), l.text[len(l.text)-most:]...)
+	}
+	return len(p), nil
+}
+
+// reason returns why the server ended, in its own words if it knew.
+func (l *lastMessages) reason() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, why, ok := strings.Cut(string(l.text), "cannot start: "); ok {
+		return strings.TrimSpace(why)
+	}
+	return "The server stopped unexpectedly. The end of " + serverLog + " may say why."
+}
+
+// GetStartProblem waits until the server has started. If it could not, it says why.
+func (a *App) GetStartProblem() string {
+	<-a.ready
+	return a.why
 }
 
 func serverAnswers() bool {
@@ -231,18 +266,6 @@ func (a *App) CallServer(method, path, body string) string {
 	return string(answer)
 }
 
-// StartTakeout begins a Google Takeout import from a folder of ZIPs.
-func (a *App) StartTakeout(folder string) string {
-	body := strings.NewReader(`{"folder":"` + strings.ReplaceAll(folder, `\`, `\\`) + `"}`)
-	resp, err := a.http.Post(serverBase+"/api/takeout/start", "application/json", body)
-	if err != nil {
-		return fmt.Sprintf(`{"error":"%v"}`, err)
-	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
-	return string(b)
-}
-
 // GetTakeoutStatus returns the current takeout job state as a JSON string.
 func (a *App) GetTakeoutStatus() string {
 	resp, err := a.http.Get(serverBase + "/api/takeout/status")
@@ -287,33 +310,11 @@ func (a *App) GetMovies(offset int) string {
 	return string(body)
 }
 
-// IndexMovies triggers the server to scan the configured movies folder.
-func (a *App) IndexMovies() string {
-	resp, err := a.http.Post(serverBase+"/api/movies/index", "", nil)
-	if err != nil {
-		return fmt.Sprintf(`{"error":"%v"}`, err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	return string(body)
-}
-
 // GetMoviesStatus returns the current movie indexing job state as a JSON string.
 func (a *App) GetMoviesStatus() string {
 	resp, err := a.http.Get(serverBase + "/api/movies/index/status")
 	if err != nil {
 		return `{"status":"error","error":"server unreachable"}`
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	return string(body)
-}
-
-// IndexFolder triggers the server to index a folder.
-func (a *App) IndexFolder(path string) string {
-	resp, err := a.http.PostForm(serverBase+"/api/index", url.Values{"path": {path}})
-	if err != nil {
-		return fmt.Sprintf("Error: %v", err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)

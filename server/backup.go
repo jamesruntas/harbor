@@ -164,7 +164,7 @@ func (b *backupJob) statusMap(src, dest string) map[string]any {
 func (b *backupJob) notBackedUp(src string, lastID int64) (added, elsewhere int) {
 	prefix := strings.TrimRight(filepath.Clean(src), `\`) + `\`
 	err := b.db.QueryRow(`SELECT COALESCE(SUM(inside AND id > ?), 0), COALESCE(SUM(NOT inside), 0)
-		FROM (SELECT id, substr(path, 1, ?) = ? COLLATE NOCASE AS inside FROM media)`,
+		FROM (SELECT id, substr(path, 1, ?) = ? COLLATE NOCASE AS inside FROM media WHERE missing = 0)`,
 		lastID, utf8.RuneCountInString(prefix), prefix).Scan(&added, &elsewhere)
 	if err != nil {
 		log.Printf("backup: cannot count new photos: %v", err)

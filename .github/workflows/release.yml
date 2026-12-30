@@ -66,6 +66,9 @@ jobs:
           # ExifTool zip contains "exiftool(-k).exe" — rename to exiftool.exe
           Get-ChildItem "exiftool_tmp" -Filter "*.exe" | Select-Object -First 1 |
             Copy-Item -Destination "$toolsDir\exiftool.exe"
+          # It does not run without this folder
+          Get-ChildItem "exiftool_tmp" -Recurse -Directory -Filter "exiftool_files" | Select-Object -First 1 |
+            Copy-Item -Destination "$toolsDir\exiftool_files" -Recurse
 
           # FFmpeg — BtbN LGPL essentials build (Windows 64-bit)
           $ffver = $env:FFMPEG_VERSION

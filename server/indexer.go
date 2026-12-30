@@ -2,7 +2,9 @@ package main
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -17,12 +19,6 @@ var supportedExts = map[string]bool{
 	".gif": true, ".webp": true, ".avif": true, ".bmp": true, ".tif": true, ".tiff": true,
 	".mp4": true, ".mov": true, ".m4v": true, ".3gp": true, ".webm": true, ".mkv": true,
 	".avi": true, ".mpg": true, ".mpeg": true, ".mts": true, ".wmv": true,
-}
-
-// newExiftool starts ExifTool with signed decimal coordinates (-74.006 rather than
-// 74 deg 0' 21.60" W), the form the database stores.
-func newExiftool(path string) (*exiftool.Exiftool, error) {
-	return exiftool.NewExiftool(exiftool.SetExiftoolBinaryPath(path), exiftool.CoordFormant("%+.6f"))
 }
 
 // fieldReader returns a function that reads a metadata field as text.
@@ -53,60 +49,113 @@ func isHiddenDir(name string) bool {
 	return strings.HasPrefix(name, ".")
 }
 
-// removeEmptyFiles drops library entries whose file is 0 bytes. The files are left
-// alone; if one is filled in later, the watcher or the next index run adds it again.
-func removeEmptyFiles(db *sql.DB) {
-	rows, err := db.Query(`SELECT id, path FROM media`)
-	if err != nil {
-		log.Printf("empty files: cannot list media: %v", err)
-		return
+// isGone reports whether a file that can't be found was deleted or moved, rather than
+// being on a drive that is unplugged: the folder that held it must still be there.
+func isGone(path, mediaFolder string) bool {
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		return false
 	}
-	var empty []int64
+	if isUnder(path, mediaFolder) {
+		return isFolder(mediaFolder)
+	}
+	return isFolder(filepath.Dir(path))
+}
+
+// isUnder compares the paths as they are written.
+func isUnder(path, folder string) bool {
+	prefix := strings.TrimRight(filepath.Clean(folder), `\`) + `\`
+	return folder != "" && len(path) > len(prefix) && strings.EqualFold(path[:len(prefix)], prefix)
+}
+
+// If this many files are missing and not one is left, their folder is probably empty
+// only because a drive is not mounted there.
+const tooManyGone = 20
+
+// checkFiles compares the library with the files on disk and reports whether it changed.
+// Entries whose file is 0 bytes are dropped; if one is filled in later, the watcher or
+// the next index run adds it again. Entries whose file is gone are hidden, and shown again
+// when it is back. The files themselves are left alone.
+func checkFiles(db *sql.DB, mediaFolder string) bool {
+	rows, err := db.Query(`SELECT id, path, missing FROM media`)
+	if err != nil {
+		log.Printf("files: cannot list media: %v", err)
+		return false
+	}
+	var empty, gone, back []int64
+	found := 0
 	for rows.Next() {
 		var id int64
 		var path string
-		if rows.Scan(&id, &path) != nil {
+		var missing bool
+		if rows.Scan(&id, &path, &missing) != nil {
 			continue
 		}
-		// A missing file is not an empty one: its drive may just be unplugged.
-		if info, err := os.Stat(path); err == nil && info.Size() == 0 {
+		info, err := os.Stat(path)
+		switch {
+		case err == nil && info.Size() == 0:
 			empty = append(empty, id)
+		case err == nil:
+			found++
+			if missing {
+				back = append(back, id)
+			}
+		case !missing && isGone(path, mediaFolder):
+			gone = append(gone, id)
 		}
 	}
 	rows.Close()
-	if len(empty) == 0 {
-		return
+	if found == 0 && len(gone) >= tooManyGone {
+		log.Printf("files: none of the library's %d files can be found, so nothing is hidden", len(gone))
+		gone = nil
+	}
+	if len(empty)+len(gone)+len(back) == 0 {
+		return false
 	}
 
 	tx, err := db.Begin()
 	if err != nil {
-		log.Printf("empty files: %v", err)
-		return
+		log.Printf("files: %v", err)
+		return false
 	}
 	defer tx.Rollback()
-	for _, id := range empty {
-		if _, err := tx.Exec(`DELETE FROM media WHERE id = ?`, id); err != nil {
-			log.Printf("empty files: %v", err)
-			return
+	for _, change := range []struct {
+		query string
+		ids   []int64
+	}{
+		{`DELETE FROM media WHERE id = ?`, empty},
+		{`UPDATE media SET missing = 1 WHERE id = ?`, gone},
+		{`UPDATE media SET missing = 0 WHERE id = ?`, back},
+	} {
+		for _, id := range change.ids {
+			if _, err := tx.Exec(change.query, id); err != nil {
+				log.Printf("files: %v", err)
+				return false
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		log.Printf("empty files: %v", err)
-		return
+		log.Printf("files: %v", err)
+		return false
 	}
-	log.Printf("empty files: hid %d library entries whose file is 0 bytes", len(empty))
+	log.Printf("files: hid %d entries whose file is 0 bytes and %d whose file is gone, %d are back", len(empty), len(gone), len(back))
+	return true
 }
 
+var errEmptyFile = errors.New("the file is empty")
+
 // indexFile extracts metadata for a single file and writes it to the DB.
-// Returns true if a new row was inserted (false if skipped as duplicate).
+// Returns true if the library shows a photo that it did not show before.
 // Shared by the bulk indexer (indexFolder) and the file watcher.
-func indexFile(path string, et *exiftool.Exiftool, db *sql.DB, thumb *Thumbnailer) bool {
+func indexFile(path string, et *exiftool.Exiftool, db *sql.DB, thumb *Thumbnailer) (bool, error) {
 	if !supportedExts[strings.ToLower(filepath.Ext(path))] {
-		return false
+		return false, nil
 	}
-	if info, err := os.Stat(path); err != nil || info.Size() == 0 {
-		log.Printf("skipped (empty or unreadable): %s", filepath.Base(path))
-		return false
+	if info, err := os.Stat(path); err != nil {
+		log.Printf("skipped (unreadable): %s: %v", filepath.Base(path), err)
+		return false, err
+	} else if info.Size() == 0 {
+		log.Printf("skipped (empty): %s", filepath.Base(path))
+		return false, errEmptyFile
 	}
 
 	var getString func(string) string
@@ -114,7 +163,11 @@ func indexFile(path string, et *exiftool.Exiftool, db *sql.DB, thumb *Thumbnaile
 
 	results := et.ExtractMetadata(path)
 	if len(results) == 0 || results[0].Err != nil {
-		log.Printf("exiftool error for %s: %v — inserting with empty metadata", filepath.Base(path), results[0].Err)
+		var err error
+		if len(results) > 0 {
+			err = results[0].Err
+		}
+		log.Printf("exiftool error for %s: %v — inserting with empty metadata", filepath.Base(path), err)
 		getString = func(string) string { return "" }
 		getFloat = func(string) float64 { return 0 }
 	} else {
@@ -130,12 +183,20 @@ func indexFile(path string, et *exiftool.Exiftool, db *sql.DB, thumb *Thumbnaile
 		duration = videoLength(getString, thumb.ffmpegPath, path)
 	}
 
+	date := dateTaken(path, getString)
+	if date == "" {
+		date = dateFromName(path)
+	}
+	if moved, err := followMove(db, path, date); moved || err != nil {
+		return moved, err
+	}
+
 	result, err := db.Exec(`INSERT OR IGNORE INTO media
 		(path, filename, date_taken, latitude, longitude, make, model, duration)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		path,
 		filepath.Base(path),
-		dateTaken(path, getString),
+		date,
 		getFloat("GPSLatitude"),
 		getFloat("GPSLongitude"),
 		getString("Make"),
@@ -144,20 +205,70 @@ func indexFile(path string, et *exiftool.Exiftool, db *sql.DB, thumb *Thumbnaile
 	)
 	if err != nil {
 		log.Printf("db insert error for %s: %v", filepath.Base(path), err)
-		return false
+		return false, err
 	}
 
 	n, _ := result.RowsAffected()
 	if n == 0 {
+		result, err := db.Exec(`UPDATE media SET missing = 0 WHERE path = ? COLLATE NOCASE AND missing = 1`, path)
+		if err != nil {
+			return false, err
+		}
+		if n, _ := result.RowsAffected(); n > 0 {
+			log.Printf("back again: %s", filepath.Base(path))
+			return true, nil
+		}
 		log.Printf("skipped (already in db): %s", filepath.Base(path))
-		return false
+		return false, nil
 	}
 
 	log.Printf("indexed: %s", filepath.Base(path))
-	var id int64
-	db.QueryRow(`SELECT id FROM media WHERE path = ?`, path).Scan(&id)
+	id, err := result.LastInsertId()
+	if err != nil {
+		return true, nil // its picture is made when somebody looks at it
+	}
 	thumb.generateAsync(id, path)
-	return true
+	return true, nil
+}
+
+// followMove finds the photo that was moved to path: same name and same second, and no
+// longer in its old place. It keeps its albums and its favorite mark.
+func followMove(db *sql.DB, path, date string) (bool, error) {
+	if !plausibleDate(date) || strings.HasSuffix(date, noTime) {
+		return false, nil
+	}
+	rows, err := db.Query(`SELECT id, path FROM media WHERE date_taken = ? AND filename = ? COLLATE NOCASE
+		AND path <> ? COLLATE NOCASE`, date, filepath.Base(path), path)
+	if err != nil {
+		return false, err
+	}
+	var id int64
+	old, candidates := "", 0
+	for rows.Next() {
+		var i int64
+		var p string
+		if rows.Scan(&i, &p) != nil {
+			continue
+		}
+		// Its old folder may be gone too, but not the drive.
+		if _, err := os.Stat(p); errors.Is(err, fs.ErrNotExist) && isFolder(filepath.VolumeName(p)+`\`) {
+			id, old = i, p
+			candidates++
+		}
+	}
+	rows.Close()
+	if candidates != 1 {
+		return false, nil
+	}
+	result, err := db.Exec(`UPDATE OR IGNORE media SET path = ?, filename = ?, missing = 0 WHERE id = ?`, path, filepath.Base(path), id)
+	if err != nil {
+		return false, err
+	}
+	if n, _ := result.RowsAffected(); n == 0 {
+		return false, nil // already listed in the new place
+	}
+	log.Printf("moved: %s is now %s", old, path)
+	return true, nil
 }
 
 // backfillLocations stores the location of photos indexed before Harbor could read
@@ -203,7 +314,7 @@ func backfillLocations(et *exiftool.Exiftool, db *sql.DB) {
 	log.Printf("locations: added to %d photos already in the library", found)
 }
 
-// knownPaths returns the path of every file in the library.
+// knownPaths returns the path of every file in the library, in lower case.
 func knownPaths(db *sql.DB) (map[string]bool, error) {
 	rows, err := db.Query(`SELECT path FROM media`)
 	if err != nil {
@@ -216,42 +327,73 @@ func knownPaths(db *sql.DB) (map[string]bool, error) {
 		if err := rows.Scan(&path); err != nil {
 			return nil, err
 		}
-		known[path] = true
+		known[strings.ToLower(path)] = true
 	}
 	return known, rows.Err()
 }
 
+// leftOut is what an index run found but did not add.
+type leftOut struct {
+	Empty       int            `json:"empty"`       // 0 bytes
+	Unsupported map[string]int `json:"unsupported"` // extension → photos and videos Harbor can't show
+	Folders     []string       `json:"folders"`     // could not be opened
+	Failed      int            `json:"failed"`      // could not be read or saved
+}
+
 // indexFolder adds every media file that is not in the library yet. Known files are
 // not read again, so running it at each start is cheap.
-func indexFolder(folderPath string, exiftoolPath string, db *sql.DB, thumb *Thumbnailer, onFile func()) error {
+func indexFolder(folderPath string, exiftoolPath string, db *sql.DB, thumb *Thumbnailer, onFile func()) (leftOut, error) {
+	left := leftOut{Unsupported: map[string]int{}, Folders: []string{}}
+	if !isFolder(folderPath) {
+		return left, fmt.Errorf("The photo folder can't be opened: %s", folderPath)
+	}
 	et, err := newExiftool(exiftoolPath)
 	if err != nil {
-		return fmt.Errorf("exiftool init failed: %w", err)
+		return left, err
 	}
 	defer et.Close()
 
-	removeEmptyFiles(db)
+	checkFiles(db, folderPath)
 	backfillLocations(et, db)
+	datesFromNames(db)
 	known, err := knownPaths(db)
 	if err != nil {
-		return fmt.Errorf("cannot list the library: %w", err)
+		return left, fmt.Errorf("The library can't be read: %w", err)
 	}
 
-	err = filepath.Walk(folderPath, func(path string, info os.FileInfo, err error) error {
+	err = filepath.WalkDir(folderPath, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			if path == folderPath {
+				return err
+			}
+			log.Printf("index: skipped %s: %v", path, err)
+			left.Folders = append(left.Folders, path)
+			return nil
 		}
-		if info.IsDir() {
-			if path != folderPath && isHiddenDir(info.Name()) {
+		if d.IsDir() {
+			if path != folderPath && isHiddenDir(d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if !known[path] && indexFile(path, et, db, thumb) {
+		if known[strings.ToLower(path)] {
+			return nil
+		}
+		if ext := strings.ToLower(filepath.Ext(path)); unsupportedMedia[ext] {
+			left.Unsupported[ext]++
+			return nil
+		}
+		added, err := indexFile(path, et, db, thumb)
+		switch {
+		case errors.Is(err, errEmptyFile):
+			left.Empty++
+		case err != nil:
+			left.Failed++
+		case added:
 			onFile()
 		}
 		return nil
 	})
 	updateVideos(et, db, thumb.ffmpegPath) // last, because it takes minutes the first time
-	return err
+	return left, err
 }

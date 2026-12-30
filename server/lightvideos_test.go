@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"bytes"
 	"encoding/json"
 	"net/http"
@@ -41,13 +42,13 @@ func TestWithoutGraphicsCardTheOriginalIsSent(t *testing.T) {
 	defer db.Close()
 	source := filepath.Join(dir, "video.mov")
 	os.WriteFile(source, []byte("video"), 0644)
-	addMedia(t, db, source, "2024-01-01T10:00:00")
+	id := addMedia(t, db, source, "2024-01-01T10:00:00")
 	mux := http.NewServeMux()
 	registerLightVideoHandlers(mux, db, newLightVideos(filepath.Join(dir, "no-ffmpeg.exe"), filepath.Join(dir, "light"), db))
 
 	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, httptest.NewRequest("POST", "/api/media/1/play", nil))
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "/api/stream/1") {
+	mux.ServeHTTP(w, httptest.NewRequest("POST", fmt.Sprintf("/api/media/%d/play", id), nil))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), fmt.Sprint("/api/stream/", id)) {
 		t.Errorf("%d %s", w.Code, w.Body)
 	}
 	w = httptest.NewRecorder()
@@ -88,10 +89,10 @@ func TestLightCopy(t *testing.T) {
 	mux := http.NewServeMux()
 	registerLightVideoHandlers(mux, db, l)
 	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, httptest.NewRequest("POST", "/api/media/1/play", nil))
+	mux.ServeHTTP(w, httptest.NewRequest("POST", fmt.Sprintf("/api/media/%d/play", id), nil))
 	var answer struct{ URL string }
 	json.Unmarshal(w.Body.Bytes(), &answer)
-	if answer.URL != "/api/media/1/light" {
+	if answer.URL != fmt.Sprintf("/api/media/%d/light", id) {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
 	r := httptest.NewRequest("GET", answer.URL, nil)

@@ -37,6 +37,7 @@ Paginated media list, newest first.
 | `month` | int | `0` | Filter by month (1–12). `0` = no filter |
 | `favorite` | int | `0` | `1` = only favorites |
 | `album` | int | `0` | Only the items in this album. `0` = no filter |
+| `undated` | int | `0` | `1` = only items without a believable date |
 | `offset` | int | `0` | Pagination offset |
 
 Page size is fixed at 100.
@@ -67,7 +68,7 @@ Videos also have `duration` in seconds, and favorites have `"favorite": true`. B
 
 ### `GET /api/months`
 
-All year/month buckets that have media, newest first. Used to build a date sidebar.
+All year/month buckets that have media, newest first. Used to build a date sidebar. Items without a believable date are in none of them; `GET /api/counts` returns `{"total": 3842, "undated": 12}`.
 
 **Response**
 ```json
@@ -207,7 +208,7 @@ The copy itself. Supports HTTP range requests. `404` if there is none.
 
 ## iPhone Upload
 
-The phone asks which photos are missing, then sends them one by one. Both requests answer `503` while a Google Takeout import is under way, and `500` if `media_folder` is not set.
+The phone asks which photos are missing, then sends them one by one. Both requests answer `503` while a Google Takeout import is under way, `503` if `media_folder` can't be opened, and `500` if it is not set. The message can be shown to the user.
 
 ### `POST /api/upload/check`
 
@@ -382,8 +383,9 @@ Server-Sent Events stream. Connect once and keep open.
 | `index-done` | Background photo index job completed |
 | `movies-done` | Background movie index job completed |
 | `backup-done` | Robocopy backup job completed |
-| `deleted` | Photos or videos were deleted |
+| `deleted` | Photos or videos were deleted, or their files are gone |
 | `albums` | Albums or favorites changed |
+| `problems` | What `GET /api/problems` returns may have changed |
 
 **Usage (Swift)**
 ```swift
@@ -440,8 +442,10 @@ The iPhone scans the code once and keeps it in the Keychain. It tries the home n
 
 These endpoints are Wails desktop UI only and not needed by the iOS app:
 
-- `POST /api/index` — desktop-triggered re-index
-- `GET /api/index/status`
-- `POST /api/takeout/start` / `status` / `confirm` / `cancel` — Google Takeout import
+- `POST /api/index` — looks for new files in `media_folder`
+- `GET /api/index/status` — progress, and in `left` what was left out: `empty`, `unsupported` by extension, `folders` that can't be opened, `failed`
+- `GET /api/problems` — `{"problems": ["..."]}`, what keeps Harbor from working fully, such as a missing tool
+- `GET /api/media/{id}/state` and `GET /api/movies/state/{id}` — why a video doesn't play: `{"state": "ok"}` (the format), `damaged` or `missing`
+- `POST /api/takeout/start` / `status` / `confirm` / `cancel` — Google Takeout import. `unfinished` in the status is the folder of an import that was cut short; `DELETE /api/takeout/unfinished` forgets it.
 - `GET /api/backup/drives` / `status` / `POST /api/backup/start` — backup management
-- `POST /api/settings` — settings write
+- `POST /api/settings` — settings write. Changed folders must exist; the error says what is wrong.

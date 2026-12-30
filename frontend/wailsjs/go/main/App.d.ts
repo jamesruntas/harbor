@@ -25,12 +25,8 @@ export function GetPhoneApp():Promise<string>;
 
 export function GetSettings():Promise<string>;
 
+export function GetStartProblem():Promise<string>;
+
 export function GetTakeoutStatus():Promise<string>;
 
-export function IndexFolder(arg1:string):Promise<string>;
-
-export function IndexMovies():Promise<string>;
-
 export function PickFolder():Promise<string>;
-
-export function StartTakeout(arg1:string):Promise<string>;
